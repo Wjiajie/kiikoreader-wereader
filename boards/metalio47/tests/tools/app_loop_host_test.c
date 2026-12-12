@@ -30,6 +30,9 @@ bool app_book_resume_context(char *p,size_t c,bool *f) { (void)p;(void)c;(void)f
 const app_desc_t app_book = {.title="book"};
 bool app_book_volume_key(app_ctx_t *ctx,int direction,app_redraw_t *redraw){(void)ctx;(void)direction;(void)redraw;return false;}
 
+const app_desc_t app_weread = {.title="weread"};
+bool wr_busy(void){return false;}
+void wr_network_tick(void){}
 const app_desc_t app_transfer = {.title="transfer"};
 static int power_open_draws, power_controls_draws, power_final_draws;
 static int power_trigger_step = -1, power_tap_step=-1, shutdowns, restarts;

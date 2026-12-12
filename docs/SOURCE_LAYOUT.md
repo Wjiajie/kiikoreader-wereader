@@ -22,8 +22,7 @@
 │   └── assets/           固件嵌入资源
 ├── tools/                构建、打包、主机侧检查和开发工具
 ├── CMakeLists.txt        ESP-IDF 顶层工程入口
-├── dependencies.lock     ESP-IDF 组件依赖锁定
-└── sdkconfig.defaults    由板级配置选用的默认构建选项
+└── dependencies.lock     ESP-IDF 组件依赖锁定
 ```
 
 ## 阅读代码建议
@@ -31,7 +30,8 @@
 1. 从 `boards/metalio47/board.json`、板级 `sdkconfig.defaults` 和 `main/CMakeLists.txt` 确认目标配置与源文件集合。
 2. 从 `main/app/app_registry.c`、`main/app/app_loop.c` 理解导航注册和生命周期。
 3. 阅读普通阅读器 `main/apps/app_book.c`，再看 [微信读书架构](WEREAD_ARCHITECTURE.md) 中列出的分层实现。
-4. 查找硬件模块时进入 `components/` 对应组件，并查看其 `README.md`、`idf_component.yml` 和 `LICENSE`。
+4. 查看 [微信读书验证报告](WEREAD_VERIFICATION.md) 和 [主机测试运行方法](BUILD_METALIO_S31.md#验证微信读书模块)。
+5. 查找硬件模块时进入 `components/` 对应组件，并查看其 `README.md`、`idf_component.yml` 和 `LICENSE`。
 
 ## 仓库边界
 

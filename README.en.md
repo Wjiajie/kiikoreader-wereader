@@ -9,12 +9,19 @@ Community firmware source for **kiikoreader Metalio S31**, based on firmware `0.
 ## Features
 
 - QR-based account login and account management.
-- Sync the WeRead shelf and covers in server order, with cached-state indicators.
+- Sync shelf metadata on login or on request. Fetch the cover when caching a book and reuse the EPUB for thumbnails.
+- Connect to saved Wi-Fi on demand. Pause or resume a download from the last completed chapter, including after a restart.
 - Cache book text and chapter images as local EPUB files.
 - Read cached books with the firmware's native reader and its existing features.
 - Upload local reading progress or download cloud progress.
 - Track and report reading time for eligible WeRead books over Wi-Fi; offline users can connect for reporting or continue local reading.
 - Reuse the existing shelf UI, pagination, and system font-size settings.
+
+## Using WeRead
+
+Sign in from the account page. Select a book to cache it for offline reading. After a pause or restart, select the same book and resume from the last saved chapter. Confirming cancellation deletes the unfinished download.
+
+This is a source update. Build the application from this revision and check the device partition layout before upgrading. The previous full-flash image erases settings and predates these changes. See the [verification report](docs/WEREAD_VERIFICATION.md) for test coverage and limitations.
 
 ## Build
 

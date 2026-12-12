@@ -128,11 +128,12 @@ static bool trailing_whitespace(const uint8_t* data, size_t len) {
 #define TRAILING_PADDING_MAX 64U
 static bool trailing_padding(const uint8_t* data, size_t len) {
     if (trailing_whitespace(data, len)) return true;
-    if (len <= TRAILING_PADDING_MAX) return true;
 #if KIIKO_BOARD_METALIO47
     if (len > TRAILING_WHITESPACE_MAX) return false;
     size_t at = 0;
     while (at < len && (data[at] == ' ' || data[at] == '\t' || data[at] == '\r' || data[at] == '\n')) ++at;
+    // A structured footer must pass validation even when shorter than the packer padding limit.
+    if (len <= TRAILING_PADDING_MAX && (len - at < 2 || memcmp(data + at, "[*", 2))) return true;
     if (len - at < 38 || memcmp(data + at, "[*AT*]", 6)) return false;
     for (size_t i = at + 6; i < at + 38; i++) {
         uint8_t c = data[i];
@@ -140,7 +141,7 @@ static bool trailing_padding(const uint8_t* data, size_t len) {
     }
     return trailing_whitespace(data + at + 38, len - at - 38);
 #else
-    return false;
+    return len <= TRAILING_PADDING_MAX;
 #endif
 }
 void zip_close(zip_reader_t* z) {

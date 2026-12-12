@@ -88,6 +88,7 @@ static bool s_qr_url, s_qr_ready;
 static char s_usb_message[96];
 static bool s_usb_requested, s_wifi_setup_requested, s_wifi_settings_only;
 #if KIIKO_BOARD_METALIO47
+#include "weread.h"
 static bool s_wifi_return_on_connect;
 #endif
 static bool s_wifi_upload_requested, s_hotspot_requested, s_direct_entry, s_usb_entry;
@@ -951,6 +952,18 @@ static void on_enter(app_ctx_t* ctx) {
             s_saved_configured = s_status.wifi_configured;
             snprintf(s_saved_ssid, sizeof(s_saved_ssid), "%s", s_status.wifi_ssid);
             snprintf(s_network_message, sizeof(s_network_message), "连接成功");
+#if KIIKO_BOARD_METALIO47
+        } else if (s_wifi_return_on_connect && s_status.mode == READ_PICO_TRANSFER_MODE_STA &&
+                   s_status.state == READ_PICO_TRANSFER_STARTING) {
+            s_session_started = true;
+            s_view = TRANSFER_NETWORKS;
+            snprintf(s_network_message, sizeof(s_network_message), "正在连接 Wi-Fi…");
+        } else if (s_wifi_return_on_connect && wr_network_state() != WR_NET_FAILED &&
+                   read_pico_transfer_get_saved_wifi(s_saved_ssid, &s_saved_configured) == ESP_OK &&
+                   s_saved_configured && (s_status.state == READ_PICO_TRANSFER_STOPPED ||
+                   (s_status.state == READ_PICO_TRANSFER_ERROR && read_pico_transfer_try_stop_if_idle()))) {
+            queue_network_start(READ_PICO_TRANSFER_MODE_STA);
+#endif
         } else {
             (void)enter_networks();
         }
@@ -1010,6 +1023,9 @@ static void transfer_on_exit(app_ctx_t* ctx) {
         clear_qr();
         s_session_started = false; // 全局循环接管保活；再次进页会从组件状态恢复。
     } else stop_session();
+#if KIIKO_BOARD_METALIO47
+    s_wifi_return_on_connect = false;
+#endif
     s_wifi_settings_only = false;
     s_usb_entry = false;
     s_direct_entry = false;

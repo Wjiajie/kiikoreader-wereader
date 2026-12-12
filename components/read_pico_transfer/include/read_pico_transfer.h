@@ -58,6 +58,7 @@ typedef struct {
     char url[64]; ///< 可访问地址，未联网为空 / Reachable address, empty when offline
     char wifi_ssid[33]; ///< 已保存网络名称，不含密码 / Saved network name, never a password
     bool wifi_configured; ///< 存在有效凭据 / Valid credentials saved
+    bool network_only; ///< STA without a file server
     bool network_ready; ///< 已取得可用网络地址 / Usable network address acquired
     unsigned sta_count; ///< 连接数 / Station count
     char ssid[33]; ///< 热点名称 / AP name

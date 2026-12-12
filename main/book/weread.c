@@ -1,4 +1,6 @@
 #include "weread_internal.h"
+#include "weread_checkpoint.h"
+#include "weread_index.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -22,6 +24,7 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -32,10 +35,11 @@
 #include "read_pico_transfer.h"
 #include "settings.h"
 
-#define WR_MAX_SHELF 8192
 #define WR_INDEX WR_DIR "/shelf.bin"
 #define WR_INDEX_TEMP WR_DIR "/shelf.part"
 #define WR_CACHED WR_DIR "/cached.bin"
+#define WR_CACHED_PREV WR_DIR "/cached.prev"
+#define WR_CACHED_PART WR_DIR "/cached.part"
 #define WR_SD_SCOPE(path) __attribute__((cleanup(read_pico_sd_access_scope_end))) \
     read_pico_sd_access_scope_t scope = read_pico_sd_access_scope(path)
 
@@ -67,16 +71,21 @@ static bool s_work_pending;
 static bool s_processing_report;
 static bool s_reader_scanning;
 static int64_t s_reader_scan_end;
-static esp_http_client_handle_t s_http_keepalive;
-static char s_http_keepalive_host[128];
+/* Keep WeRead API and CDN image sessions separate. Sharing one client forces a
+ * full TLS teardown on every host switch and makes illustrated-book caching crawl. */
+typedef struct {
+    esp_http_client_handle_t client;
+    char host[128];
+} wr_http_slot_t;
+static wr_http_slot_t s_http_service;
+static wr_http_slot_t s_http_media;
 static struct {
     wr_report_t account_book;
     char chapter[WR_ID];
     wr_reader_t fields;
     int64_t expires;
 } s_report_fields;
-// Each HTTP request owns redirect and cookie-capture state, so bounded cache
-// prefetch requests can overlap without corrupting one another.
+// Only the worker owns HTTP clients. Detach callbacks before releasing request storage.
 typedef struct {
     char absolute[WR_HTTP_URL_BYTES];
     char redirected[WR_HTTP_URL_BYTES];
@@ -84,23 +93,48 @@ typedef struct {
     char current[WR_HTTP_URL_BYTES];
     char cookie_snapshot[1024];
     bool capture_service_cookies;
-    bool capture_body;
-    bool body_overflow;
-    bool *post_started;
-    size_t body_limit, body_used, body_capacity;
-    char *body_data;
 } wr_http_context_t;
 static StaticSemaphore_t s_cookie_mutex_storage;
 static SemaphoreHandle_t s_cookie_mutex;
+/* 书架 / 已缓存索引是 UI 任务与 worker 任务共享的 PSRAM 指针。原先无锁，且
+ * clear() 是非原子的 free + 置 NULL，两个任务会各自 free 同一块内存，把 TLSF
+ * 空闲链写坏（表现为 heap_caps_check_integrity 遍历时算出垃圾块指针）。
+ * 现在所有读写都串行化，并且只在持锁时换指针、在锁内读出副本。 */
+static StaticSemaphore_t s_index_mutex_storage;
+static SemaphoreHandle_t s_index_mutex;
+
+static bool index_lock(void) {
+    if (!s_index_mutex) {
+        static bool warned;
+        if (!warned) { warned = true; ESP_LOGE("WEREAD", "index mutex missing; shelf index unavailable"); }
+        return false;
+    }
+    if (xSemaphoreTake(s_index_mutex, pdMS_TO_TICKS(10000)) != pdTRUE) {
+        ESP_LOGW("WEREAD", "index lock timeout; skipping shelf index access");
+        return false;
+    }
+    return true;
+}
+
+static void index_unlock(void) {
+    if (s_index_mutex) (void)xSemaphoreGive(s_index_mutex);
+}
 static wr_result_t s_result;
 static wr_job_t s_active_job;
-static atomic_bool s_cancel;
+static atomic_bool s_cancel, s_paused, s_changed;
 static unsigned s_done, s_total;
 static char s_qr[180];
 static wr_account_t s_http_account;
+/* In-memory shelf / cached-id snapshots avoid reopening SD indexes on every UI query. */
+static wr_book_t *s_shelf_mem;
+static unsigned s_shelf_mem_count;
+static char s_shelf_mem_owner[WR_ID];
+static char (*s_cached_ids)[WR_ID];
+static unsigned s_cached_id_count;
+static char s_cached_ids_owner[WR_ID];
+static uint32_t s_cached_ids_library;
 static char s_cookies[1024];
 static _Atomic bool s_expired;
-static _Atomic bool s_http_open_failed;
 static _Atomic(const char *) s_error_message = "操作失败，请检查网络后重试";
 static const char *s_result_message = "操作失败，请检查网络后重试";
 /* 阅读会话归属于开书时的账号：统计与上报都用这份快照，切号后不会写到新账号。
@@ -120,6 +154,7 @@ static void restore_session_cookie(void);
 static bool wr_url_allowed(const char *url, bool service);
 static bool cover_redirect_url(const char *current, const char *location,
                                char out[WR_HTTP_URL_BYTES]);
+static void *json_alloc(size_t size);
 
 const char *wr_error_message(void) { return atomic_load(&s_error_message); }
 void wr_error_set(const char *message) { if (message && *message) atomic_store(&s_error_message, message); }
@@ -259,12 +294,6 @@ static bool add_stats(const char *owner, unsigned seconds) {
     return result == ESP_OK;
 }
 
-bool wr_online(void) {
-    read_pico_transfer_status_t status;
-    read_pico_transfer_get_status(&status);
-    return status.network_ready && status.mode == READ_PICO_TRANSFER_MODE_STA;
-}
-
 bool wr_safe(const char *value) {
     if (!value || !*value) return false;
     for (; *value; ++value) if (!isalnum((unsigned char)*value) && !strchr("-_.~", *value)) return false;
@@ -280,12 +309,52 @@ bool wr_value(const cJSON *value, char *out, size_t size) {
 
 bool wr_cancelled(void) { return !s_processing_report && atomic_load(&s_cancel); }
 void wr_cancel(void) { atomic_store(&s_cancel, true); }
+void wr_cache_changed(void) { s_changed = true; }
+void wr_cache_pause(void) {
+    portENTER_CRITICAL(&s_lock);
+    if (s_result == WR_BUSY && s_active_job == WR_CACHE) {
+        s_paused = true;
+        s_cancel = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+}
+
+bool wr_cache_resume_info(const wr_book_t *book, unsigned *done, unsigned *total) {
+    wr_account_t account;
+    if (!book || wr_busy() || !read_account(&account)) return false;
+    WR_SD_SCOPE(WR_DIR);
+    wr_download_t task;
+    if (!scope.allowed || !wr_checkpoint_find(&task, account.library, book->id)) return false;
+    if (done) *done = task.state.done;
+    if (total) *total = task.state.total;
+    return true;
+}
+
+bool wr_cache_discard(const wr_book_t *book) {
+    wr_account_t account;
+    if (!book || wr_busy() || !read_account(&account)) return false;
+    WR_SD_SCOPE(WR_DIR);
+    return scope.allowed && wr_checkpoint_remove(account.library, book->id);
+}
+
+bool wr_cache_resume(const wr_book_t *book) {
+    return book && wr_start(WR_CACHE, book, 0, 0);
+}
+
+wr_task_t wr_task_snapshot(void) {
+    portENTER_CRITICAL(&s_lock);
+    wr_task_t task = {.job=s_active_job, .result=s_result, .done=s_done, .total=s_total,
+        .message=s_result_message, .resumable=s_active_job == WR_CACHE && s_done > 0 &&
+            s_result != WR_OK && s_result != WR_CHANGED};
+    portEXIT_CRITICAL(&s_lock);
+    task.network = wr_network_state();
+    return task;
+}
 
 /* 阅读会话期间保持接收唤醒，退出时恢复原有省电策略。 */
 static void radio_hold(bool on) {
     if (on == s_radio_held) return;
-    s_radio_held = on;
-    (void)read_pico_transfer_radio_hold(on);
+    if (read_pico_transfer_radio_hold(on) == ESP_OK || !on) s_radio_held = on;
 }
 
 static bool account_is(const char *owner, uint32_t library) {
@@ -314,6 +383,7 @@ static esp_err_t capture_cookie(esp_http_client_event_t *event) {
         if (n && n < WR_HTTP_URL_BYTES) {
             memcpy(context->location,event->header_value,n);
             context->location[n]=0;
+            wr_heap_probe("cookie:location");
         }
         return ESP_OK;
     }
@@ -347,52 +417,23 @@ static esp_err_t capture_cookie(esp_http_client_event_t *event) {
         s_cookies[used+len]=0;
         save_session_cookies();
     }
+    wr_heap_probe("cookie:set-cookie");
     cookie_unlock();
     return ESP_OK;
 }
 
-static void http_keepalive_drop(void) {
-    if (s_http_keepalive) {
-        esp_http_client_cleanup(s_http_keepalive);
-        s_http_keepalive = NULL;
+static void http_slot_drop(wr_http_slot_t *slot) {
+    if (!slot) return;
+    if (slot->client) {
+        esp_http_client_cleanup(slot->client);
+        slot->client = NULL;
     }
-    s_http_keepalive_host[0] = 0;
+    slot->host[0] = 0;
 }
 
-static esp_err_t capture_keepalive_event(esp_http_client_event_t *event) {
-    wr_http_context_t *request = event ? event->user_data : NULL;
-    if (!request) return ESP_OK;
-    if (event->event_id == HTTP_EVENT_HEADERS_SENT && request->post_started) {
-        *request->post_started = true;
-    }
-    if (event->event_id == HTTP_EVENT_ON_DATA && request->capture_body) {
-        if (wr_cancelled()) return ESP_FAIL;
-        if (event->data_len < 0 || (size_t)event->data_len > request->body_limit - request->body_used) {
-            request->body_overflow = true;
-            return ESP_FAIL;
-        }
-        size_t needed = request->body_used + (size_t)event->data_len;
-        if (needed > request->body_capacity) {
-            size_t next = request->body_capacity ? request->body_capacity : 4096;
-            while (next < needed) {
-                size_t grown = next <= request->body_limit / 2 ? next * 2 : request->body_limit;
-                if (grown <= next) { next = needed; break; }
-                next = grown;
-            }
-            if (next > request->body_limit) next = request->body_limit;
-            char *data = heap_caps_realloc(request->body_data, next + 1,
-                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (!data) return ESP_ERR_NO_MEM;
-            request->body_data = data;
-            request->body_capacity = next;
-        }
-        if (event->data_len) {
-            memcpy(request->body_data + request->body_used, event->data, (size_t)event->data_len);
-            request->body_used += (size_t)event->data_len;
-        }
-        return ESP_OK;
-    }
-    return capture_cookie(event);
+static void http_keepalive_drop(void) {
+    http_slot_drop(&s_http_service);
+    http_slot_drop(&s_http_media);
 }
 
 static bool http_url_host(const char *url, char host[128]) {
@@ -407,161 +448,10 @@ static bool http_url_host(const char *url, char host[128]) {
     return true;
 }
 
-static esp_http_client_handle_t http_keepalive_get(const char *url, wr_http_context_t *request) {
-    char host[128];
-    if (!http_url_host(url, host)) return NULL;
-    if (s_http_keepalive && strcasecmp(host, s_http_keepalive_host)) http_keepalive_drop();
-    if (!s_http_keepalive) {
-        esp_http_client_config_t config = {
-            .url = url, .timeout_ms = 15000, .buffer_size = 4096, .buffer_size_tx = 2048,
-            .crt_bundle_attach = esp_crt_bundle_attach, .disable_auto_redirect = true,
-            .keep_alive_enable = true, .keep_alive_idle = 10, .keep_alive_interval = 5,
-            .keep_alive_count = 2, .user_agent = WR_AGENT,
-            .event_handler = capture_keepalive_event, .user_data = request,
-        };
-        s_http_keepalive = esp_http_client_init(&config);
-        if (!s_http_keepalive) return NULL;
-        snprintf(s_http_keepalive_host, sizeof(s_http_keepalive_host), "%s", host);
-    } else {
-        if (esp_http_client_set_url(s_http_keepalive, url) != ESP_OK ||
-            esp_http_client_set_event_handler(s_http_keepalive, capture_keepalive_event) != ESP_OK ||
-            esp_http_client_set_user_data(s_http_keepalive, request) != ESP_OK) return NULL;
-    }
-    return s_http_keepalive;
-}
-
-static char *http_request_reusable(wr_http_context_t *request, const char *url, const char *body,
-                                   const char *referer, size_t limit, size_t *length,
-                                   bool *post_started) {
-    request->capture_body = true;
-    request->body_limit = limit;
-    request->post_started = post_started;
-    request->capture_service_cookies = url[0] == '/';
-    bool service = request->capture_service_cookies;
-    char *absolute = request->absolute;
-    const bool upgrade = !service && !strncmp(url, "http://", 7);
-    const char *prefix = service ? WR_HOST : upgrade ? "https://" : "";
-    int n = snprintf(absolute, WR_HTTP_URL_BYTES, "%s%s", prefix, upgrade ? url + 7 : url);
-    if (n < 0 || n >= WR_HTTP_URL_BYTES || (!service && !wr_url_allowed(absolute, false))) {
-        wr_error_set("微信读书请求地址无效");
-        return NULL;
-    }
-    for (const char *p = absolute; *p; ++p) {
-        if ((unsigned char)*p <= ' ' || *p == '\\') {
-            wr_error_set("微信读书请求地址无效");
-            return NULL;
-        }
-    }
-    cookie_lock();
-    memcpy(request->cookie_snapshot, s_cookies, sizeof(request->cookie_snapshot));
-    request->cookie_snapshot[sizeof(request->cookie_snapshot)-1] = 0;
-    cookie_unlock();
-
-    char request_host[128];
-    bool reused = http_url_host(absolute, request_host) && s_http_keepalive &&
-        !strcasecmp(request_host, s_http_keepalive_host);
-    esp_http_client_handle_t http = http_keepalive_get(absolute, request);
-    if (!http) { wr_error_set("无法创建网络请求"); http_keepalive_drop(); return NULL; }
-    esp_http_client_delete_all_headers(http);
-    esp_http_client_reset_redirect_counter(http);
-    esp_http_client_set_method(http, body ? HTTP_METHOD_POST : HTTP_METHOD_GET);
-    esp_http_client_set_header(http, "Accept-Encoding", "identity");
-    esp_http_client_set_header(http, "Referer", referer ? referer : WR_HOST "/");
-    if (service) {
-        esp_http_client_set_header(http, "Accept", "application/json, text/plain, */*");
-        esp_http_client_set_header(http, "Origin", WR_HOST);
-        if (request->cookie_snapshot[0])
-            esp_http_client_set_header(http, "Cookie", request->cookie_snapshot);
-    }
-    int body_size = body ? (int)strlen(body) : 0;
-    if (body) esp_http_client_set_header(http, "Content-Type", "application/json;charset=UTF-8");
-    if (esp_http_client_set_post_field(http, body, body_size) != ESP_OK) {
-        wr_error_set("无法准备微信读书请求");
-        http_keepalive_drop();
-        return NULL;
-    }
-    int64_t started = esp_timer_get_time();
-    int code = 0;
-    for (unsigned redirects = 0;;) {
-        request->location[0] = 0;
-        free(request->body_data);
-        request->body_data = NULL;
-        request->body_used = request->body_capacity = 0;
-        request->body_overflow = false;
-        snprintf(request->current, sizeof(request->current), "%s", absolute);
-        if (wr_cancelled()) { wr_error_set("操作已取消"); http_keepalive_drop(); return NULL; }
-        esp_err_t result = esp_http_client_perform(http);
-        if (result != ESP_OK) {
-            int tls_code = 0, tls_flags = 0;
-            esp_err_t tls_error = esp_http_client_get_and_clear_last_tls_error(http, &tls_code, &tls_flags);
-            if (request->body_overflow) wr_error_set("微信读书响应超出允许大小");
-            else if (wr_cancelled()) wr_error_set("操作已取消");
-            else if (tls_error != ESP_OK || result == ESP_ERR_HTTP_CONNECT) {
-                s_http_open_failed = true;
-                wr_error_set("微信读书网络连接失败，请检查 Wi-Fi 后重试");
-            } else wr_error_set("读取微信读书响应失败");
-            ESP_LOGW("WEREAD", "HTTP perform failed url=%s err=%s tls=%s code=%d flags=0x%x bytes=%u",
-                     url, esp_err_to_name(result), esp_err_to_name(tls_error), tls_code,
-                     (unsigned)tls_flags, (unsigned)request->body_used);
-            free(request->body_data);
-            request->body_data = NULL;
-            http_keepalive_drop();
-            return NULL;
-        }
-        code = esp_http_client_get_status_code(http);
-        if (code == 401 || code == 403) {
-            if (service) { s_expired = true; wr_error_set("登录已失效，请重新扫码"); }
-            else wr_error_set("微信读书图片请求未获授权");
-        } else if (code < 200 || code >= 300) wr_error_set("微信读书接口返回错误");
-        bool redirect = code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
-        if (!redirect) break;
-        if (redirects++ >= 5) { wr_error_set("微信读书接口重定向次数过多"); http_keepalive_drop(); return NULL; }
-        char redirected[WR_HTTP_URL_BYTES];
-        if (!service) {
-            if (!cover_redirect_url(request->current, request->location, redirected) ||
-                !wr_url_allowed(redirected, false) || esp_http_client_set_url(http, redirected) != ESP_OK) {
-                wr_error_set("微信读书图片重定向地址不受支持");
-                http_keepalive_drop();
-                return NULL;
-            }
-        } else {
-            if (esp_http_client_set_redirection(http) != ESP_OK ||
-                esp_http_client_get_url(http, redirected, sizeof(redirected)) != ESP_OK ||
-                !wr_url_allowed(redirected, true)) {
-                wr_error_set("微信读书接口重定向失败");
-                http_keepalive_drop();
-                return NULL;
-            }
-        }
-        ESP_LOGI("WEREAD", "HTTP redirect %s -> %s", url, redirected);
-        snprintf(absolute, WR_HTTP_URL_BYTES, "%s", redirected);
-        if (code == 301 || code == 302 || code == 303) {
-            esp_http_client_set_method(http, HTTP_METHOD_GET);
-            esp_http_client_set_post_field(http, NULL, 0);
-            body_size = 0;
-        }
-        free(request->body_data);
-        request->body_data = NULL;
-    }
-    if (code != 200 || !request->body_data) {
-        if (code == 200 && !request->body_data && request->body_used == 0) {
-            request->body_data = heap_caps_malloc(1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        }
-        if (code != 200 || !request->body_data) {
-            free(request->body_data);
-            request->body_data = NULL;
-            http_keepalive_drop();
-            return NULL;
-        }
-    }
-    request->body_data[request->body_used] = 0;
-    if (length) *length = request->body_used;
-    ESP_LOGI("WEREAD", "HTTP complete url=%s bytes=%u elapsed_ms=%lld connection_reused=%d",
-             request->current, (unsigned)request->body_used,
-             (long long)((esp_timer_get_time() - started) / 1000), reused);
-    char *result = request->body_data;
-    request->body_data = NULL;
-    return result;
+static wr_http_slot_t *http_slot_for_host(const char *host, bool service) {
+    (void)host;
+    if (service) return &s_http_service;
+    return &s_http_media;
 }
 
 static void restore_session_cookie(void) {
@@ -678,13 +568,86 @@ static bool report_display_busy(void) {
     return busy;
 }
 
+/* Reuse one TLS session per host on the open/fetch/read path. perform() keep-alive
+ * returned a non-2xx on device, so this stays on the verified streaming API.
+ * esp_http_client_prepare() resets the request line, and a still-connected
+ * client skips the handshake. */
+static bool http_arm_stream(const char *url, wr_http_context_t *request, bool service,
+                            const char *referer, const char *body, bool force_new,
+                            wr_http_slot_t **slot_out, esp_http_client_handle_t *http_out,
+                            bool *reused) {
+    char host[128];
+    if (!http_url_host(url, host)) return false;
+    wr_http_slot_t *slot = http_slot_for_host(host, service);
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 16384)
+        http_slot_drop(service ? &s_http_media : &s_http_service);
+    if (force_new || (slot->client && strcasecmp(slot->host, host))) http_slot_drop(slot);
+    if (reused) *reused = slot->client != NULL;
+    if (slot->client && (esp_http_client_set_url(slot->client, url) != ESP_OK ||
+                         esp_http_client_set_user_data(slot->client, request) != ESP_OK)) {
+        http_slot_drop(slot);
+        if (reused) *reused = false;
+    }
+    if (!slot->client) {
+        esp_http_client_config_t config = {
+            .url = url, .timeout_ms = service ? 30000 : 45000, .buffer_size = 4096, .buffer_size_tx = 2048,
+            .crt_bundle_attach = esp_crt_bundle_attach, .disable_auto_redirect = true,
+            .keep_alive_enable = true, .keep_alive_idle = 30, .keep_alive_interval = 10,
+            .keep_alive_count = 4, .user_agent = WR_AGENT,
+            .event_handler = capture_cookie, .user_data = request,
+        };
+        slot->client = esp_http_client_init(&config);
+        if (!slot->client) return false;
+        snprintf(slot->host, sizeof(slot->host), "%s", host);
+    }
+    esp_http_client_handle_t http = slot->client;
+    esp_http_client_delete_all_headers(http);
+    esp_http_client_set_method(http, body ? HTTP_METHOD_POST : HTTP_METHOD_GET);
+    esp_http_client_set_header(http, "User-Agent", WR_AGENT);
+    esp_http_client_set_header(http, "Host", host);
+    esp_http_client_set_header(http, "Connection", "keep-alive");
+    esp_http_client_set_header(http, "Accept-Encoding", "identity");
+    esp_http_client_set_header(http, "Referer", referer ? referer : WR_HOST "/");
+    if (service) {
+        esp_http_client_set_header(http, "Accept", "application/json, text/plain, */*");
+        esp_http_client_set_header(http, "Origin", WR_HOST);
+        if (request->cookie_snapshot[0])
+            esp_http_client_set_header(http, "Cookie", request->cookie_snapshot);
+    }
+    if (body) esp_http_client_set_header(http, "Content-Type", "application/json;charset=UTF-8");
+    *slot_out = slot;
+    *http_out = http;
+    return true;
+}
+
+// The control task polls STA. Wait without consuming chapter retries or restarting the radio here.
+static bool wait_for_link(void) {
+    static unsigned last_generation;
+    unsigned generation = wr_network_generation();
+    if (generation != last_generation) {
+        http_keepalive_drop();
+        last_generation = generation;
+    }
+    if (wr_online()) return true;
+    http_keepalive_drop();
+    if (s_processing_report || s_active_job == WR_CHECK) return false;
+    int64_t until = esp_timer_get_time() + 61000000;
+    while (!wr_cancelled() && esp_timer_get_time() < until) {
+        wr_network_t state = wr_network_state();
+        if (state != WR_NET_RECONNECTING && state != WR_NET_ONLINE && state != WR_NET_CONNECTING) break;
+        if (wr_online()) return true;
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    return false;
+}
+
 static char *http_request(const char *url, const char *body, const char *referer, size_t limit,
                           size_t *length, wr_http_chunk_fn chunk, void *context,
                           bool *fields_received, bool *post_started) {
     const int64_t request_started_us = esp_timer_get_time();
-    s_http_open_failed = false;
+    wr_heap_probe("http_request:enter");
     if (wr_cancelled()) { s_error_message = "操作已取消"; return NULL; }
-    if (!wr_online()) { http_keepalive_drop(); s_error_message = "Wi-Fi 未连接或网络尚未就绪"; return NULL; }
+    if (!wait_for_link()) { wr_error_set("网络已中断，请重新连接后重试"); return NULL; }
     if (url[0] == '/') restore_session_cookie();
     wr_http_context_t *request = heap_caps_calloc(1, sizeof(*request), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!request) { s_error_message = "内存不足，无法创建微信读书请求"; return NULL; }
@@ -697,44 +660,30 @@ static char *http_request(const char *url, const char *body, const char *referer
     if (url_size < 0 || url_size >= WR_HTTP_URL_BYTES) {
         s_error_message = "微信读书请求地址过长";
         free(request);
+        wr_heap_probe("http_request:url_too_long");
         return NULL;
     }
-    if (!service && !wr_url_allowed(absolute, false)) {
+    if (!wr_url_allowed(absolute, service)) {
         log_rejected_image_url(absolute);
         s_error_message="微信读书图片地址不受支持";
         free(request);
+        wr_heap_probe("http_request:url_rejected");
         return NULL;
     }
-    for (const char *p = absolute; *p; ++p) if ((unsigned char)*p <= ' ' || *p == '\\') { free(request); return NULL; }
+    for (const char *p = absolute; *p; ++p) if ((unsigned char)*p <= ' ' || *p == '\\') { free(request); wr_heap_probe("http_request:url_badchar"); return NULL; }
     cookie_lock();
     memcpy(request->cookie_snapshot, s_cookies, sizeof(request->cookie_snapshot));
     request->cookie_snapshot[sizeof(request->cookie_snapshot)-1] = 0;
     cookie_unlock();
-    /* Keep the proven open/fetch/read path for complete responses. The experimental
-     * esp_http_client_perform() keep-alive path returned non-2xx during a real
-     * WeRead cache request; do not reuse it until the server response is diagnosed. */
-    http_keepalive_drop();
-    esp_http_client_config_t config = {
-        /* Keep the HTTP/TLS working set modest on S31: the panel and Wi-Fi
-         * driver need internal RAM while mbedTLS allocates AES/GCM contexts. */
-        .url = absolute, .timeout_ms = 15000, .buffer_size = 4096, .buffer_size_tx = 2048,
-        /* open/fetch_headers/read is the streaming API; it needs an explicit
-         * redirect loop because perform() is not used here. */
-        .crt_bundle_attach = esp_crt_bundle_attach, .disable_auto_redirect = true,
-        .user_agent = WR_AGENT, .event_handler = capture_cookie, .user_data = request,
-    };
-    esp_http_client_handle_t http = esp_http_client_init(&config);
-    if (!http) { s_error_message = "无法创建网络请求"; free(request); return NULL; }
-    esp_http_client_set_header(http, "Accept-Encoding", "identity");
-    esp_http_client_set_header(http, "Referer", referer ? referer : WR_HOST "/");
-    if (service) {
-        esp_http_client_set_header(http,"Accept","application/json, text/plain, */*");
-        esp_http_client_set_header(http,"Origin",WR_HOST);
-        if (request->cookie_snapshot[0]) esp_http_client_set_header(http,"Cookie",request->cookie_snapshot);
-    }
-    if (body) {
-        esp_http_client_set_method(http, HTTP_METHOD_POST);
-        esp_http_client_set_header(http, "Content-Type", "application/json;charset=UTF-8");
+    wr_http_slot_t *stream_slot = NULL;
+    esp_http_client_handle_t http = NULL;
+    bool stream_reused = false;
+    if (!http_arm_stream(absolute, request, service, referer, body, false,
+                         &stream_slot, &http, &stream_reused)) {
+        s_error_message = "无法创建网络请求";
+        free(request);
+        wr_heap_probe("http_request:arm_failed");
+        return NULL;
     }
     char *data = NULL;
     size_t used = 0, capacity = 0;
@@ -752,13 +701,24 @@ static char *http_request(const char *url, const char *body, const char *referer
         request->location[0]=0;
         int64_t open_start = esp_timer_get_time();
         esp_err_t open_error = esp_http_client_open(http, body_size);
+        if (open_error != ESP_OK && stream_reused) {
+            ESP_LOGW("WEREAD", "HTTP reused open failed endpoint=%s err=%s; opening a new session",
+                     service ? "api" : "media", esp_err_to_name(open_error));
+            http_slot_drop(stream_slot);
+            stream_slot = NULL;
+            http = NULL;
+            stream_reused = false;
+            if (http_arm_stream(request->current, request, service, referer, body_size ? body : NULL,
+                                true, &stream_slot, &http, &stream_reused))
+                open_error = esp_http_client_open(http, body_size);
+            else open_error = ESP_FAIL;
+        }
         if (open_error != ESP_OK) {
-            s_http_open_failed = true;
             s_error_message = "微信读书网络连接失败，请检查 Wi-Fi 后重试";
             int tls_code = 0, tls_flags = 0;
-            esp_err_t tls_error = esp_http_client_get_and_clear_last_tls_error(http, &tls_code, &tls_flags);
-            ESP_LOGW("WEREAD", "HTTP open failed url=%s err=%s ms=%lld tls=%s code=%d flags=0x%x internal=%u largest=%u",
-                     url, esp_err_to_name(open_error), (long long)((esp_timer_get_time()-open_start)/1000),
+            esp_err_t tls_error = http ? esp_http_client_get_and_clear_last_tls_error(http, &tls_code, &tls_flags) : ESP_FAIL;
+            ESP_LOGW("WEREAD", "HTTP open failed endpoint=%s err=%s ms=%lld tls=%s code=%d flags=0x%x internal=%u largest=%u",
+                     service ? "api" : "media", esp_err_to_name(open_error), (long long)((esp_timer_get_time()-open_start)/1000),
                      esp_err_to_name(tls_error), tls_code, (unsigned)tls_flags,
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
@@ -772,7 +732,7 @@ static char *http_request(const char *url, const char *body, const char *referer
         }
         declared = esp_http_client_fetch_headers(http);
         code = esp_http_client_get_status_code(http);
-        ESP_LOGI("WEREAD", "HTTP %s code=%d declared=%lld chunked=%d", url, code, (long long)declared,
+        ESP_LOGI("WEREAD", "HTTP %s code=%d declared=%lld chunked=%d", service ? "api" : "media", code, (long long)declared,
                  (int)esp_http_client_is_chunked_response(http));
         bool redirect = code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
         char *redirected = request->redirected;
@@ -780,12 +740,12 @@ static char *http_request(const char *url, const char *body, const char *referer
         if (redirects >= 5) { s_error_message="微信读书封面重定向次数过多"; goto cleanup; }
         if (!service) {
             if (!cover_redirect_url(request->current,request->location,redirected)) {
-                ESP_LOGW("WEREAD","cover redirect invalid location='%s'",request->location);
+                ESP_LOGW("WEREAD","cover redirect invalid location");
                 s_error_message = "微信读书图片重定向地址不受支持";
                 goto cleanup;
             }
             if (!wr_url_allowed(redirected,false) || esp_http_client_set_url(http,redirected)!=ESP_OK) {
-                ESP_LOGW("WEREAD","cover redirect target rejected location='%s' target='%s'",request->location,redirected);
+                ESP_LOGW("WEREAD","cover redirect target rejected");
                 s_error_message = "微信读书图片重定向地址不受支持";
                 goto cleanup;
             }
@@ -797,12 +757,17 @@ static char *http_request(const char *url, const char *body, const char *referer
             }
         }
         if (!wr_url_allowed(redirected, service)) {
-            ESP_LOGW("WEREAD","redirect target rejected service=%d target='%s'",service,redirected);
+            ESP_LOGW("WEREAD","redirect target rejected service=%d",service);
             s_error_message = "微信读书图片重定向地址不受支持";
             goto cleanup;
         }
-        ESP_LOGI("WEREAD", "HTTP redirect %s -> %s", url, redirected);
+        ESP_LOGI("WEREAD", "HTTP redirect service=%d", service);
         snprintf(request->current,sizeof(request->current),"%s",redirected);
+        if (stream_slot) {
+            char redirected_host[128];
+            if (http_url_host(redirected, redirected_host))
+                snprintf(stream_slot->host, sizeof(stream_slot->host), "%s", redirected_host);
+        }
         if (code == 301 || code == 302 || code == 303) {
             body_size = 0;
             esp_http_client_set_method(http, HTTP_METHOD_GET);
@@ -838,7 +803,7 @@ static char *http_request(const char *url, const char *body, const char *referer
             size_t remaining = limit - used;
             if (!remaining) break;
             int n = esp_http_client_read(http, data, (int)(remaining < 2048 ? remaining : 2048));
-            if (n < 0) { read_failed = true; goto cleanup; }
+            if (n < 0 || n > 2048 || (size_t)n > remaining) { read_failed = true; goto cleanup; }
             used += (size_t)n;
             if (n && chunk(data, (size_t)n, context)) {
                 *fields_received = true;
@@ -860,20 +825,31 @@ static char *http_request(const char *url, const char *body, const char *referer
             data = grown;
             capacity = next;
         }
-        int n = esp_http_client_read(http, data + used, (int)(capacity - used));
-        if (n < 0) { read_failed = true; goto cleanup; }
+        size_t want = capacity - used;
+        if (want > 16384) want = 16384;
+        int n = esp_http_client_read(http, data + used, (int)want);
+        if (n < 0 || (size_t)n > want) { read_failed = true; goto cleanup; }
         used += (size_t)n;
+        if (n > 0 && (used / 32768u) != ((used - (size_t)n) / 32768u)) vTaskDelay(1);
         if (!n || esp_http_client_is_complete_data_received(http)) {
             complete = esp_http_client_is_complete_data_received(http);
             break;
         }
     }
 cleanup:
-    esp_http_client_cleanup(http);
+    if (stream_slot && stream_slot->client) {
+        bool hold = complete && code == 200 && !wr_cancelled() &&
+                    esp_http_client_is_persistent_connection(stream_slot->client);
+        if (hold) {
+            (void)esp_http_client_set_user_data(stream_slot->client, NULL);
+            (void)esp_http_client_clear_response_buffer(stream_slot->client);
+        } else http_slot_drop(stream_slot);
+    }
     free(request);
+    wr_heap_probe("http_request:cleanup");
     if (chunk && (complete || *fields_received) && !wr_cancelled()) {
         *fields_received = true;
-        ESP_LOGI("WEREAD", "reader HTML bytes=%u full_response=%d", (unsigned)used, complete);
+        ESP_LOGI("WEREAD", "stream bytes=%u complete=%d", (unsigned)used, complete);
         free(data);
         return NULL;
     }
@@ -883,18 +859,25 @@ cleanup:
         else if (wr_cancelled()) s_error_message = "操作已取消";
         else if (code != 200) { /* Preserve the more specific HTTP/authentication message. */ }
         else s_error_message = "微信读书响应未完整接收";
-        ESP_LOGW("WEREAD", "HTTP read failed url=%s complete=%d bytes=%u", url, (int)complete, (unsigned)used);
+        ESP_LOGW("WEREAD", "HTTP read failed endpoint=%s complete=%d bytes=%u", service ? "api" : "media", (int)complete, (unsigned)used);
         free(data); return NULL;
     }
     data[used] = 0;
-    ESP_LOGI("WEREAD", "HTTP complete url=%s bytes=%u elapsed_ms=%lld", url, (unsigned)used,
-             (long long)((esp_timer_get_time()-request_started_us)/1000));
+    ESP_LOGI("WEREAD", "HTTP complete endpoint=%s bytes=%u elapsed_ms=%lld connection_reused=%d", service ? "api" : "media", (unsigned)used,
+             (long long)((esp_timer_get_time()-request_started_us)/1000), (int)stream_reused);
     if (length) *length = used;
     return data;
 }
 
 char *wr_http(const char *url, const char *body, const char *referer, size_t limit, size_t *length) {
-    return http_request(url, body, referer, limit, length, NULL, NULL, NULL, NULL);
+    unsigned before = wr_network_generation();
+    char *out = http_request(url, body, referer, limit, length, NULL, NULL, NULL, NULL);
+    // Only repeat reads. A failed submission may already have reached the server.
+    bool read_only = !body || !strncmp(url, "/web/book/chapter/", 18) || !strcmp(url, "/web/book/chapterInfos");
+    if (!out && read_only && !s_processing_report && !s_expired && !wr_cancelled() &&
+        (!wr_online() || before != wr_network_generation()) && wait_for_link())
+        out = http_request(url, body, referer, limit, length, NULL, NULL, NULL, NULL);
+    return out;
 }
 
 bool wr_http_reader_fields(const char *url, size_t limit, wr_http_chunk_fn chunk, void *context) {
@@ -925,7 +908,7 @@ static bool renew_session(void) {
     cJSON *json = cJSON_ParseWithOpts(raw, NULL, true);
     free(raw);
     if (!json) {
-        s_expired = true;
+        wr_error_set("登录续期响应无效，请稍后重试");
         ESP_LOGW("WEREAD", "session renewal response parse failed");
         return false;
     }
@@ -972,7 +955,12 @@ static cJSON *wr_json_limit(const char *url, const char *body, size_t limit) {
         if (!error) error = cJSON_GetObjectItemCaseSensitive(json, "errCode");
         if ((cJSON_IsNumber(error) && error->valueint == -2012) ||
             (cJSON_IsString(error) && !strcmp(error->valuestring, "-2012"))) s_expired = true;
-        if (attempt == 0 && s_expired && renew_session()) { cJSON_Delete(json); continue; }
+        if (s_expired) {
+            cJSON_Delete(json);
+            if (attempt == 0 && renew_session()) continue;
+            if (s_expired) wr_error_set("登录已失效，请重新扫码");
+            return NULL;
+        }
         return json;
     }
     return NULL;
@@ -982,14 +970,46 @@ cJSON *wr_json(const char *url, const char *body) {
     return wr_json_limit(url, body, 3 * 1024 * 1024);
 }
 
-static FILE *open_shelf(const char *owner, wr_shelf_header_t *header) {
+static void shelf_mem_clear_locked(void) {
+    free(s_shelf_mem);
+    s_shelf_mem = NULL;
+    s_shelf_mem_count = 0;
+    s_shelf_mem_owner[0] = 0;
+}
+
+static void cached_ids_clear_locked(void) {
+    free(s_cached_ids);
+    s_cached_ids = NULL;
+    s_cached_id_count = 0;
+    s_cached_ids_owner[0] = 0;
+    s_cached_ids_library = 0;
+}
+
+static void indexes_mem_clear(void) {
+    if (!index_lock()) return;
+    shelf_mem_clear_locked();
+    cached_ids_clear_locked();
+    index_unlock();
+}
+
+static int cached_id_cmp(const void *a, const void *b) {
+    return strncmp((const char *)a, (const char *)b, WR_ID);
+}
+
+static FILE *open_shelf(const char *owner, wr_shelf_header_t *header, size_t *width) {
     if (!read_pico_sd_io_ready() || !owner[0]) return NULL;
     FILE *file = fopen(WR_INDEX, "rb");
     if (!file) file = fopen(WR_DIR "/shelf.prev", "rb");
-    if (file && (fread(header, sizeof(*header), 1, file) != 1 ||
-                 strncmp(header->owner, owner, sizeof(header->owner)) || header->count > WR_MAX_SHELF)) {
+    if (!file) return NULL;
+    if (fread(header, sizeof(*header), 1, file) != 1 ||
+        strncmp(header->owner, owner, sizeof(header->owner)) || header->count > WR_MAX_SHELF ||
+        !(*width = wr_record_width(file,header->count))) {
+        /* Layout mismatch or corrupt: ignore without deleting. Sync will rewrite. */
+        ESP_LOGW("WEREAD", "shelf index layout mismatch; ignoring stale shelf.bin");
         fclose(file);
-        file = NULL;
+        /* 唯一调用者 ensure_shelf_mem_locked 已经清过内存索引；这里不再碰共享指针，
+         * 因为 open_shelf 也会在未持锁的上下文被调用。 */
+        return NULL;
     }
     return file;
 }
@@ -1005,39 +1025,101 @@ static bool owned_path(const char *owner, const char *id, char path[WR_PATH]) {
     return n > 0 && n < WR_PATH;
 }
 
-static FILE *open_cached(const char *owner, const char *mode) {
-    FILE *file = fopen(WR_CACHED,mode);
+static FILE *open_cached(const char *owner, const char *mode, size_t *width) {
+    FILE *file = fopen(WR_CACHED, mode);
+    if (!file && errno == ENOENT) file = fopen(WR_CACHED_PREV, mode);
     if (!file) return NULL;
     wr_account_t account;
     uint32_t library;
-    if (read_account(&account) && !strcmp(account.owner,owner) &&
-        fread(&library,sizeof(library),1,file) == 1 && library == account.library) return file;
+    if (!read_account(&account) || strcmp(account.owner, owner) ||
+        fread(&library, sizeof(library), 1, file) != 1 || library != account.library) {
+        fclose(file);
+        return NULL;
+    }
+    *width = wr_record_width(file,-1);
+    if (!*width) { fclose(file); errno = EINVAL; return NULL; }
+    return file;
+}
+
+static bool ensure_cached_ids_locked(const char *owner) {
+    wr_account_t account;
+    if (!owner[0] || !read_account(&account) || strcmp(account.owner, owner)) {
+        cached_ids_clear_locked();
+        return false;
+    }
+    if (!strcmp(s_cached_ids_owner, owner) && s_cached_ids_library == account.library)
+        return true;
+    cached_ids_clear_locked();
+    size_t width;
+    FILE *file = open_cached(owner, "rb", &width);
+    if (!file) {
+        /* Missing or unreadable index → empty set for this owner (avoid reopening per book). */
+        snprintf(s_cached_ids_owner, sizeof(s_cached_ids_owner), "%s", owner);
+        s_cached_ids_library = account.library;
+        return true;
+    }
+    wr_book_t item;
+    unsigned count = 0;
+    while (count < WR_MAX_SHELF && wr_record_read(file, width, &item)) ++count;
+    if (ferror(file)) { fclose(file); cached_ids_clear_locked(); return false; }
+    if (!count) {
+        fclose(file);
+        snprintf(s_cached_ids_owner, sizeof(s_cached_ids_owner), "%s", owner);
+        s_cached_ids_library = account.library;
+        return true;
+    }
+    char (*ids)[WR_ID] = json_alloc((size_t)count * sizeof(*ids));
+    if (!ids) { fclose(file); return false; }
+    if (fseek(file, (long)sizeof(uint32_t), SEEK_SET)) { free(ids); fclose(file); return false; }
+    for (unsigned i = 0; i < count; ++i) {
+        if (!wr_record_read(file, width, &item)) { free(ids); fclose(file); return false; }
+        memcpy(ids[i], item.id, WR_ID);
+    }
     fclose(file);
-    return NULL;
+    qsort(ids, count, sizeof(*ids), cached_id_cmp);
+    s_cached_ids = ids;
+    s_cached_id_count = count;
+    snprintf(s_cached_ids_owner, sizeof(s_cached_ids_owner), "%s", owner);
+    s_cached_ids_library = account.library;
+    return true;
 }
 
 static bool cached_record(const char *owner, const char *id) {
-    FILE *file = open_cached(owner,"rb");
-    if (!file) return false;
-    wr_book_t item;
-    bool found = false;
-    for (unsigned i = 0; i < WR_MAX_SHELF && fread(&item,sizeof(item),1,file) == 1; ++i) {
-        if (!strncmp(item.id,id,sizeof(item.id))) { found = true; break; }
-    }
-    fclose(file);
+    if (!id || !id[0]) return false;
+    if (!index_lock()) return false;
+    bool found = ensure_cached_ids_locked(owner) && s_cached_id_count &&
+                 bsearch(id, s_cached_ids, s_cached_id_count, sizeof(*s_cached_ids), cached_id_cmp) != NULL;
+    index_unlock();
     return found;
 }
 
 static bool remember_cached(const wr_book_t *book) {
-    if (cached_record(s_http_account.owner,book->id)) return true;
-    FILE *file = open_cached(s_http_account.owner,"r+b");
-    bool ok = true;
-    if (!file) {
-        file = fopen(WR_CACHED,"w+b");
-        ok = file && fwrite(&s_http_account.library,sizeof(s_http_account.library),1,file) == 1;
+    if (cached_record(s_http_account.owner, book->id)) return true;
+    size_t width = WR_RECORD_V2;
+    FILE *src = open_cached(s_http_account.owner, "rb", &width);
+    if (!src && (errno != ENOENT || !access(WR_CACHED, F_OK) || !access(WR_CACHED_PREV, F_OK))) return false;
+    FILE *dst = fopen(WR_CACHED_PART, "wb");
+    bool ok = dst && fwrite(&s_http_account.library, sizeof(s_http_account.library), 1, dst) == 1;
+    if (src) {
+        wr_book_t old;
+        while (ok && wr_record_read(src, width, &old)) ok = fwrite(&old, width, 1, dst) == 1;
+        ok = ok && feof(src) && !ferror(src);
+        if (fclose(src)) ok = false;
     }
-    ok = ok && !fseek(file,0,SEEK_END) && fwrite(book,sizeof(*book),1,file) == 1 && !fflush(file) && !fsync(fileno(file));
-    if (file && fclose(file)) ok = false;
+    ok = ok && fwrite(book, width, 1, dst) == 1 && !fflush(dst) && !fsync(fileno(dst));
+    if (dst && fclose(dst)) ok = false;
+    if (ok && index_lock()) {
+        // FAT rename cannot replace a file. A reset between renames leaves a readable .prev.
+        if (!access(WR_CACHED, F_OK))
+            ok = (!unlink(WR_CACHED_PREV) || errno == ENOENT) && !rename(WR_CACHED, WR_CACHED_PREV);
+        if (ok) ok = !rename(WR_CACHED_PART, WR_CACHED);
+        if (ok) {
+            cached_ids_clear_locked();
+            unlink(WR_CACHED_PREV);
+        }
+        index_unlock();
+    } else ok = false;
+    if (!ok) unlink(WR_CACHED_PART);
     return ok;
 }
 
@@ -1047,7 +1129,61 @@ bool wr_book_path(const wr_book_t *book, char path[WR_PATH]) {
     if (!owned_path(owner, book->id, path)) return false;
     WR_SD_SCOPE(path);
     struct stat st;
-    return scope.allowed && cached_record(owner,book->id) && stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+    return scope.allowed && cached_record(owner, book->id) &&
+           stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+static bool ensure_shelf_mem_locked(const char *owner) {
+    if (!owner[0]) { shelf_mem_clear_locked(); return false; }
+    if (!strcmp(s_shelf_mem_owner, owner)) return true;
+    shelf_mem_clear_locked();
+    wr_shelf_header_t header;
+    size_t width;
+    FILE *file = open_shelf(owner, &header, &width);
+    if (!file) return false;
+    if (!header.count) {
+        fclose(file);
+        snprintf(s_shelf_mem_owner, sizeof(s_shelf_mem_owner), "%s", owner);
+        return true;
+    }
+    wr_book_t *books = json_alloc((size_t)header.count * sizeof(*books));
+    if (!books) { fclose(file); return false; }
+    for (unsigned j=0; j<header.count; ++j) if (!wr_record_read(file, width, &books[j]) || !wr_safe(books[j].id)) {
+        free(books);
+        fclose(file);
+        return false;
+    }
+    fclose(file);
+    s_shelf_mem = books;
+    s_shelf_mem_count = header.count;
+    snprintf(s_shelf_mem_owner, sizeof(s_shelf_mem_owner), "%s", owner);
+    return true;
+}
+
+static int visible_shelf_locked(int requested, wr_book_t *book, const char *owner, bool logged) {
+    if (logged) {
+        if (!ensure_shelf_mem_locked(owner)) return 0;
+        if (requested < 0) return (int)s_shelf_mem_count;
+        if (requested >= (int)s_shelf_mem_count || !book) return 0;
+        *book = s_shelf_mem[requested];
+        return 1;
+    }
+    size_t width;
+    FILE *file = open_cached(owner, "rb", &width);
+    if (!file) return 0;
+    wr_book_t record;
+    char path[WR_PATH];
+    struct stat st;
+    bool found = false;
+    int result = 0;
+    for (unsigned i = 0; i < WR_MAX_SHELF && wr_record_read(file, width, &record); ++i) {
+        if (!owned_path(owner, record.id, path) || stat(path, &st) || st.st_size <= 0) continue;
+        if (requested == result) { *book = record; found = true; break; }
+        ++result;
+    }
+    fclose(file);
+    if (requested >= 0) return found;
+    return result;
 }
 
 static int visible_shelf(int requested, wr_book_t *book) {
@@ -1055,27 +1191,9 @@ static int visible_shelf(int requested, wr_book_t *book) {
     if (!scope.allowed) return 0;
     char owner[WR_ID];
     bool logged = wr_account(owner, NULL, NULL);
-    wr_shelf_header_t header;
-    FILE *file = logged ? open_shelf(owner,&header) : open_cached(owner,"rb");
-    if (!file) return 0;
-    int result = 0;
-    if (logged && requested < 0) result = (int)header.count;
-    else if (logged && requested < (int)header.count &&
-             !fseek(file, (long)(sizeof(header) + (size_t)requested*sizeof(*book)), SEEK_SET)) {
-        result = fread(book, sizeof(*book), 1, file) == 1;
-    } else if (!logged) {
-        wr_book_t record;
-        char path[WR_PATH];
-        struct stat st;
-        bool found = false;
-        for (unsigned i = 0; i < WR_MAX_SHELF && fread(&record, sizeof(record), 1, file) == 1; ++i) {
-            if (!owned_path(owner, record.id, path) || stat(path, &st) || st.st_size <= 0) continue;
-            if (requested == result) { *book = record; found = true; break; }
-            ++result;
-        }
-        if (requested >= 0) result = found;
-    }
-    fclose(file);
+    if (!index_lock()) return 0;
+    int result = visible_shelf_locked(requested, book, owner, logged);
+    index_unlock();
     return result;
 }
 
@@ -1155,124 +1273,84 @@ static bool preview_from_epub(const char *path, uint8_t *pixels) {
     return ok;
 }
 
-static void sync_covers(unsigned first, unsigned count) {
-    uint8_t *pixels = json_alloc(BOOK_COVER_W * BOOK_COVER_H);
+static void save_book_preview(const char *owner, const wr_book_t *book, const char *epub) {
+    char path[WR_PATH], temp[WR_PATH+8];
+    if (!cover_path(owner, book, path)) return;
+    struct stat st;
+    const size_t bytes = BOOK_COVER_W * BOOK_COVER_H;
+    if (!stat(path, &st) && st.st_size == bytes) return;
+    uint8_t *pixels = json_alloc(bytes);
     if (!pixels) return;
-    unsigned downloaded = 0;
-    for (unsigned i = 0; i < count && !wr_cancelled(); ++i) {
-        int64_t cover_start = esp_timer_get_time();
-        wr_book_t book;
-        char path[WR_PATH], url[sizeof(book.cover)+8];
-        if (!wr_shelf_get((int)(first+i), &book)) break;
-        if (!cover_path(s_http_account.owner, &book, path)) continue;
-        struct stat st;
-        if (!stat(path,&st) && st.st_size == BOOK_COVER_W * BOOK_COVER_H) {
-            wr_work_progress(++downloaded,count);
-            continue;
+    if (preview_from_epub(epub, pixels)) {
+        snprintf(temp, sizeof(temp), "%s.part", path);
+        if (write_file(temp, pixels, bytes)) {
+            if (!stat(path, &st) && st.st_size != bytes) unlink(path);
+            if (rename(temp, path)) unlink(temp);
         }
-        if (!stat(path,&st)) unlink(path); /* discard a partial file left by an interrupted write */
-        // 已缓存的书先用本地 EPUB 封面，避免同步时重复请求同一本书的图片。
-        // Cached books use their EPUB cover first, avoiding another image request during sync.
-        char epub[WR_PATH];
-        bool local = wr_book_path(&book,epub);
-        int64_t local_start = esp_timer_get_time();
-        bool ok = local && preview_from_epub(epub,pixels);
-        int64_t local_ms = (esp_timer_get_time() - local_start) / 1000;
-        if (!ok && local) ESP_LOGW("WEREAD","cached EPUB has no usable cover book=%s",book.id);
-        snprintf(url, sizeof(url), "%s%s", !strncmp(book.cover, "//", 2) ? "https:" : "", book.cover);
-        size_t length=0;
-        char *image=NULL;
-        int64_t net_start = esp_timer_get_time();
-        for (unsigned attempt=0;!ok && book.cover[0] && attempt<3 && !image && !wr_cancelled();++attempt) {
-            image=wr_http(url,NULL,NULL,4*1024*1024,&length);
-            if (!image && attempt<2) vTaskDelay(pdMS_TO_TICKS(300u*(attempt+1)));
-        }
-        int64_t net_ms = (esp_timer_get_time() - net_start) / 1000;
-        int64_t decode_start = esp_timer_get_time();
-        if (!ok) ok = image && book_cover_thumbnail((uint8_t *)image,length,length>=8 && (uint8_t)image[0]==0x89,pixels);
-        int64_t decode_ms = (esp_timer_get_time() - decode_start) / 1000;
-        int64_t write_start = esp_timer_get_time();
-        if (ok) {
-            char temp[WR_PATH];
-            int n=snprintf(temp,sizeof(temp),"%s.part",path);
-            ok=n>0 && (size_t)n<sizeof(temp) && write_file(temp,pixels,BOOK_COVER_W*BOOK_COVER_H) &&
-                (unlink(path)==0 || errno==ENOENT) && rename(temp,path)==0;
-            if (!ok && n>0 && (size_t)n<sizeof(temp)) unlink(temp);
-        }
-        int64_t write_ms = (esp_timer_get_time() - write_start) / 1000;
-        ESP_LOGI("WEREAD", "cover stage book=%s local_ms=%lld net_ms=%lld bytes=%u decode_ms=%lld write_ms=%lld total_ms=%lld result=%d",
-                 book.id, (long long)local_ms, (long long)net_ms, (unsigned)length,
-                 (long long)decode_ms, (long long)write_ms,
-                 (long long)((esp_timer_get_time()-cover_start)/1000), ok);
-        if (!ok) ESP_LOGW("WEREAD","cover unavailable book=%s url=%s error=%s",book.id,book.cover,wr_error_message());
-        else ++downloaded;
-        free(image);
-        wr_work_progress(downloaded, count);
     }
     free(pixels);
 }
 
-static bool sync_shelf(void) {
-    /* Keep the shelf request independent from the small chapter JSON budget;
-     * large libraries may exceed several megabytes.  The SAX adapter is being
-     * introduced separately, so this compatibility path uses PSRAM-backed
-     * storage with a generous firmware-wide ceiling. */
-    cJSON *json = NULL;
-    for (unsigned attempt = 0; attempt < 2 && !wr_cancelled(); ++attempt) {
-        json = wr_json_limit("/web/shelf/sync", NULL, 16u * 1024u * 1024u);
-        if (json || !s_http_open_failed || attempt != 0 || wr_cancelled()) break;
-        ESP_LOGW("WEREAD", "shelf sync connect failed before HTTP response; retrying once");
-        vTaskDelay(pdMS_TO_TICKS(500));
-    }
-    if (!json) return false;
-    cJSON *books = cJSON_GetObjectItemCaseSensitive(json, "books");
-    if (!cJSON_IsArray(books) && cJSON_IsObject(json)) {
-        cJSON *data = cJSON_GetObjectItemCaseSensitive(json, "data");
-        if (cJSON_IsObject(data)) books = cJSON_GetObjectItemCaseSensitive(data, "books");
-    }
-    ESP_LOGI("WEREAD", "sync response json=%d books=%d", cJSON_IsObject(json), cJSON_IsArray(books));
-    int count = cJSON_GetArraySize(books);
+// Queue only visible, already cached books. Missing thumbnails never trigger HTTP.
+typedef struct { char owner[WR_ID], id[WR_ID]; } wr_preview_t;
+static EXT_RAM_BSS_ATTR wr_preview_t s_previews[9];
+static unsigned s_preview_count;
+
+void wr_preview_request(const wr_book_t *book) {
+    wr_preview_t next = {0};
+    if (!s_worker || !book || !wr_safe(book->id)) return;
+    wr_account(next.owner, NULL, NULL);
+    snprintf(next.id, sizeof(next.id), "%s", book->id);
+    portENTER_CRITICAL(&s_lock);
+    unsigned i = 0;
+    while (i < s_preview_count && memcmp(&next, &s_previews[i], sizeof(next))) ++i;
+    if (i == s_preview_count && i < sizeof(s_previews)/sizeof(*s_previews)) s_previews[s_preview_count++] = next;
+    portEXIT_CRITICAL(&s_lock);
+    xTaskNotifyGive(s_worker);
+}
+
+static void rebuild_preview(const wr_preview_t *item) {
+    char epub[WR_PATH];
+    wr_book_t book = {0};
+    memcpy(book.id, item->id, sizeof(book.id));
     WR_SD_SCOPE(WR_DIR);
-    if (!scope.allowed) { s_error_message = "SD 卡不可用"; cJSON_Delete(json); return false; }
-    if (!cJSON_IsArray(books)) {
-        const cJSON *error = cJSON_GetObjectItemCaseSensitive(json,"errcode");
-        if (!error) error = cJSON_GetObjectItemCaseSensitive(json,"errCode");
-        if (cJSON_IsNumber(error) && error->valueint == -2012) {
-            s_expired = true; s_error_message = "登录已失效，请重新扫码";
-        } else s_error_message = "书架响应中缺少书籍列表";
-        cJSON_Delete(json); return false;
-    }
-    if (count > WR_MAX_SHELF) { s_error_message = "书架书籍数量超出支持范围"; cJSON_Delete(json); return false; }
-    if (!ensure_directory(WR_DIR)) { s_error_message = "无法创建书架索引目录"; cJSON_Delete(json); return false; }
-    wr_book_t *records = json_alloc((size_t)(count+1)*sizeof(*records));
+    if (scope.allowed && owned_path(item->owner, item->id, epub))
+        save_book_preview(item->owner, &book, epub);
+}
+
+static bool sync_shelf(void) {
     wr_shelf_header_t header = {0};
     snprintf(header.owner, sizeof(header.owner), "%s", s_http_account.owner);
-    cJSON *entry;
-    if (records) cJSON_ArrayForEach(entry, books) {
-        wr_book_t *record = &records[header.count];
-        memset(record, 0, sizeof(*record));
-        if (!wr_value(cJSON_GetObjectItemCaseSensitive(entry, "bookId"), record->id, sizeof(record->id)) || !wr_safe(record->id)) {
-            continue;
+    wr_book_t *records = NULL;
+    bool ok = false;
+    for (unsigned attempt = 0; attempt < 3 && !wr_cancelled(); ++attempt) {
+        http_keepalive_drop();
+        wr_shelf_stream_t *parser = wr_shelf_stream_new();
+        if (!parser) { wr_error_set("书架内存不足"); return false; }
+        bool received = false;
+        http_request("/web/shelf/sync", NULL, NULL, 16u * 1024u * 1024u, NULL,
+                     wr_shelf_chunk, parser, &received, NULL);
+        bool expired = s_expired;
+        ok = wr_shelf_finish(parser, received, &expired, &records, &header.count);
+        if (ok) break;
+        if (expired) {
+            s_expired = true;
+            if (!attempt && renew_session()) continue;
+            break;
         }
-        (void)wr_value(cJSON_GetObjectItemCaseSensitive(entry, "title"), record->title, sizeof(record->title));
-        (void)wr_value(cJSON_GetObjectItemCaseSensitive(entry, "author"), record->author, sizeof(record->author));
-        if (!wr_value(cJSON_GetObjectItemCaseSensitive(entry, "cover"), record->cover, sizeof(record->cover))) record->cover[0] = 0;
-        const cJSON *date = cJSON_GetObjectItemCaseSensitive(entry, "readUpdateTime");
-        record->updated = cJSON_IsNumber(date) && date->valuedouble >= 0 && date->valuedouble <= UINT32_MAX ? (uint32_t)date->valuedouble : 0;
-        ++header.count;
+        if (received || wr_cancelled() || attempt == 2) break;
+        vTaskDelay(pdMS_TO_TICKS(800u * (attempt + 1)));
     }
-    cJSON_Delete(json);
-    if (!records) { s_error_message = "内存不足，无法读取书架"; return false; }
-    wr_work_progress(0, header.count);
-    /* WeRead's response may include pinned/unfinished entries in a different
-     * order from its visible recent-reading shelf. Sort by its update timestamp,
-     * descending; stable ties retain server order. */
-    for (unsigned i=1;i<header.count;++i) {
-        wr_book_t value=records[i]; unsigned j=i;
-        while (j && records[j-1].updated < value.updated) { records[j]=records[j-1]; --j; }
-        records[j]=value;
+    if (!ok) return false;
+    WR_SD_SCOPE(WR_DIR);
+    if (!scope.allowed || !ensure_directory(WR_DIR)) {
+        free(records);
+        wr_error_set("SD 卡不可用，无法保存书架");
+        return false;
     }
-    bool ok = records && !wr_cancelled();
+    // Keep wire order in storage. Sorting/filtering operates on UI index keys only.
+    wr_work_progress(header.count, header.count);
+    ok = !wr_cancelled();
     if (ok) {
         FILE *file = fopen(WR_INDEX_TEMP, "wb");
         ok = file && fwrite(&header, sizeof(header), 1, file) == 1;
@@ -1284,19 +1362,24 @@ static bool sync_shelf(void) {
         if (ok && !wr_cancelled()) {
             // FAT rename cannot replace an existing destination.
             const char *backup = WR_DIR "/shelf.prev";
-            unlink(backup);
-            bool moved = rename(WR_INDEX, backup) == 0;
-            ok = (moved || access(WR_INDEX, F_OK) != 0) && rename(WR_INDEX_TEMP, WR_INDEX) == 0;
-            if (ok) unlink(backup);
-            else if (moved) rename(backup, WR_INDEX);
+            if (!access(WR_INDEX, F_OK))
+                ok = (!unlink(backup) || errno == ENOENT) && !rename(WR_INDEX, backup);
+            else ok = errno == ENOENT;
+            if (ok) ok = !rename(WR_INDEX_TEMP, WR_INDEX);
+            if (ok) unlink(backup); // open_shelf falls back to .prev if publication failed.
         } else ok = false;
         if (!ok) unlink(WR_INDEX_TEMP);
     }
+    if (ok && index_lock()) {
+        shelf_mem_clear_locked();
+        s_shelf_mem = records;
+        s_shelf_mem_count = header.count;
+        snprintf(s_shelf_mem_owner, sizeof(s_shelf_mem_owner), "%s", header.owner);
+        index_unlock();
+        records = NULL;
+    }
     free(records);
     if (!ok && !wr_cancelled()) s_error_message = "书架索引写入 SD 卡失败";
-    /* Cover network I/O belongs to explicit shelf sync only. Keep the reader
-     * and shelf-entry paths local-only, and report successful cached covers. */
-    if (ok && header.count) sync_covers(0, header.count);
     return ok;
 }
 
@@ -1325,18 +1408,7 @@ static bool check_session(void) {
         return true;
     }
     if (s_expired) return false;
-    ESP_LOGW("WEREAD", "session check light response incompatible; falling back to full shelf");
-    response = wr_json("/web/shelf/sync", NULL);
-    if (!response) return false;
-    const cJSON *books = cJSON_GetObjectItemCaseSensitive(response, "books");
-    if (!cJSON_IsArray(books)) {
-        payload = cJSON_GetObjectItemCaseSensitive(response, "data");
-        books = cJSON_GetObjectItemCaseSensitive(payload, "books");
-    }
-    valid = cJSON_IsArray(books);
-    cJSON_Delete(response);
-    if (valid) ESP_LOGI("WEREAD", "session check mode=full elapsed_ms=%lld", (long long)((esp_timer_get_time()-started)/1000));
-    else if (!s_expired) s_error_message = "无法验证微信读书登录状态，请稍后重试";
+    wr_error_set("暂时无法确认登录状态");
     return valid;
 }
 
@@ -1394,7 +1466,10 @@ static bool login(void) {
                     unlink(WR_INDEX);
                     unlink(WR_DIR "/shelf.prev");
                     unlink(WR_CACHED);
+                    unlink(WR_CACHED_PREV);
+                    unlink(WR_CACHED_PART);
                 }
+                indexes_mem_clear();
                 // 换账号：旧会话立即失效，避免把旧账号的时长记到新账号。
                 // Account switched: retire the old session so its time can never bill the new one.
                 radio_hold(false);
@@ -1416,10 +1491,12 @@ bool wr_logout(bool remove_books) {
         WR_SD_SCOPE(WR_DIR);
         if (!scope.allowed || !wr_safe(account.owner)) return false;
         char path[WR_PATH];
-        FILE *files = open_cached(account.owner,"rb");
+        size_t width;
+        FILE *files = open_cached(account.owner,"rb", &width);
+        if (!files && errno != ENOENT) return false;
         bool ok = true;
         wr_book_t item;
-        while (files && fread(&item,sizeof(item),1,files) == 1) {
+        while (files && wr_record_read(files, width, &item)) {
             if (!owned_path(account.owner,item.id,path) || (unlink(path) && errno != ENOENT)) { ok = false; break; }
             (void)book_progress_forget(path);
             (void)book_title_clear(path);
@@ -1430,7 +1507,10 @@ bool wr_logout(bool remove_books) {
         if (unlink(WR_INDEX) && errno != ENOENT) return false;
         if (unlink(WR_DIR "/shelf.prev") && errno != ENOENT) return false;
         if (unlink(WR_CACHED) && errno != ENOENT) return false;
+        if (unlink(WR_CACHED_PREV) && errno != ENOENT) return false;
+        if (unlink(WR_CACHED_PART) && errno != ENOENT) return false;
     }
+    indexes_mem_clear();
     memset(account.token, 0, sizeof(account.token));
     if (!save_account(&account)) return false;
     return clear_session_cookies();
@@ -1473,9 +1553,10 @@ static void run_work(const wr_work_t *work) {
             else if (!ensure_directory(WR_DIR)) { s_error_message="缓存失败：无法创建缓存目录"; ok=false; }
             else if (!owned_path(s_http_account.owner,work->book.id,path)) { s_error_message="缓存失败：书籍标识无效"; ok=false; }
             else if (!ensure_directory(app_settings_books_dir())) { s_error_message="缓存失败：无法创建书籍保存目录"; ok=false; }
-            else ok=wr_cache(&work->book,path);
+            else ok=wr_cache(&work->book,path,s_http_account.library);
             if (!ok) ESP_LOGE("WEREAD","cache failed book=%s phase=download-or-package error=%s errno=%d",work->book.id,s_error_message,errno);
             if (ok) {
+                save_book_preview(s_http_account.owner, &work->book, path);
                 ok = remember_cached(&work->book);
                 if (ok && work->book.title[0]) (void)book_title_set(path,work->book.title);
                 if (!ok) s_error_message="缓存失败：书籍已下载，但本地缓存索引写入失败";
@@ -1517,7 +1598,9 @@ static void run_work(const wr_work_t *work) {
     portENTER_CRITICAL(&s_lock);
     s_qr[0] = 0;
     s_result_message = s_error_message;
-    s_result = s_expired ? WR_EXPIRED : wr_cancelled() ? WR_CANCELLED : ok ? WR_OK : WR_FAILED;
+    s_result = s_expired ? WR_EXPIRED : s_changed ? WR_CHANGED :
+        (ok && work->kind == WR_CACHE) ? WR_OK : s_paused ? WR_PAUSED :
+        wr_cancelled() ? WR_CANCELLED : ok ? WR_OK : WR_FAILED;
     portEXIT_CRITICAL(&s_lock);
 }
 
@@ -1538,6 +1621,7 @@ bool wr_start(wr_job_t job, const wr_book_t *book, unsigned first, unsigned coun
         if (book) s_work.book = *book;
         else memset(&s_work.book, 0, sizeof(s_work.book));
         s_work_pending = true;
+        s_paused = s_changed = false;
         atomic_store(&s_cancel, false);
         s_result = WR_BUSY;
         s_active_job = job;
@@ -1564,6 +1648,8 @@ wr_result_t wr_status(char *qr, size_t qr_size, unsigned *done, unsigned *total)
     portEXIT_CRITICAL(&s_lock);
     return result;
 }
+
+bool wr_busy(void) { return wr_status(NULL, 0, NULL, NULL) == WR_BUSY; }
 
 bool wr_reporting_book(const char *path, wr_book_t *book) {
     char expected[WR_PATH], prefix[16];
@@ -1663,6 +1749,7 @@ static void worker_task(void *arg) {
         bool pending = false;
         wr_report_t report;
         portENTER_CRITICAL(&s_lock);
+        wr_preview_t preview = {0};
         bool work = s_work_pending;
         if (work) s_work_pending = false;
         if (!work) {
@@ -1677,6 +1764,7 @@ static void worker_task(void *arg) {
                 }
             }
         }
+        if (!work && slot < 0 && s_preview_count) preview = s_previews[--s_preview_count];
         portEXIT_CRITICAL(&s_lock);
 
         if (work) {
@@ -1687,6 +1775,7 @@ static void worker_task(void *arg) {
             process_report((unsigned)slot, &report);
             http_keepalive_drop();
         } else {
+            if (preview.id[0]) { rebuild_preview(&preview); continue; }
             ulTaskNotifyTake(pdTRUE, pending ? pdMS_TO_TICKS(500) : portMAX_DELAY);
         }
     }
@@ -1694,6 +1783,7 @@ static void worker_task(void *arg) {
 
 void wr_init(void) {
     if (s_worker) return;
+    if (!s_index_mutex) s_index_mutex = xSemaphoreCreateMutexStatic(&s_index_mutex_storage);
     if (!s_cookie_mutex) s_cookie_mutex = xSemaphoreCreateMutexStatic(&s_cookie_mutex_storage);
     if (!s_cookie_mutex) {
         ESP_LOGE("WEREAD", "cookie mutex initialization failed");
@@ -1701,8 +1791,10 @@ void wr_init(void) {
     }
     s_worker = xTaskCreateStatic(worker_task, "weread", sizeof(s_worker_stack),
                                  NULL, 2, s_worker_stack, &s_worker_tcb);
-    if (s_worker) ESP_LOGI("WEREAD", "worker ready stack=%u", (unsigned)sizeof(s_worker_stack));
-    else ESP_LOGE("WEREAD", "worker initialization failed");
+    if (s_worker) {
+        ESP_LOGI("WEREAD", "worker ready stack=%u reset_reason=%d",
+                 (unsigned)sizeof(s_worker_stack), (int)esp_reset_reason());
+    } else ESP_LOGE("WEREAD", "worker initialization failed");
 }
 
 void wr_reading_start(const char *path, bool enabled, int64_t now_ms) {

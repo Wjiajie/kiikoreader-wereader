@@ -661,9 +661,15 @@ EpdRect epd_difference_image_base(
         __atomic_store_n(&s_diff_pending,true,__ATOMIC_RELEASE);
         xTaskNotifyGive(render_context.feed_tasks[1]);
         if(xSemaphoreTake(s_diff_done,pdMS_TO_TICKS(2000))==pdTRUE)return s_diff_job.result;
-        // 超时只在工作核归还缓冲后回退，绝不遗留写入旧帧的任务。/ On timeout fall back only after the worker returns ownership; never leave writes targeting old frames.
-        __atomic_store_n(&s_diff_cancel,true,__ATOMIC_RELAXED);
-        if(xSemaphoreTake(s_diff_done,pdMS_TO_TICKS(100))!=pdTRUE)abort();
+        // Reclaim an unstarted job atomically. An active worker still owns the frame,
+        // so never start a second writer until it acknowledges cancellation.
+        if (!__atomic_exchange_n(&s_diff_pending,false,__ATOMIC_ACQ_REL)) {
+            __atomic_store_n(&s_diff_cancel,true,__ATOMIC_RELAXED);
+            if (xSemaphoreTake(s_diff_done,pdMS_TO_TICKS(2000)) != pdTRUE) {
+                ESP_LOGE("epd","Core1 did not release frame buffers after cancellation");
+                abort();
+            }
+        }
         __atomic_store_n(&s_diff_cancel,false,__ATOMIC_RELAXED);
         ESP_LOGW("epd","Core1 difference timed out; using C");
     }

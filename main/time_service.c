@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
- * 中文：S3 RTC 离线走时；在线每小时校准，离线每六小时短连已保存 WiFi。
- * English: S3 RTC keeps offline time; calibrate hourly online or briefly every six hours offline.
+ * 中文：RTC 离线走时，S31 仅在已联网时自动校时。
+ * English: Only Pico opens a temporary Wi-Fi session for offline calibration.
  */
 #ifdef ESP_PLATFORM
 #include "ui_locale_format.h"
@@ -80,16 +80,23 @@ void app_time_service_poll(bool idle) {
     read_pico_transfer_get_status(&status);
     bool online = status.state == READ_PICO_TRANSFER_READY &&
                   status.mode == READ_PICO_TRANSFER_MODE_STA && status.network_ready;
+#if KIIKO_BOARD_METALIO47
+    // On S31 a temporary clock connection can starve a user-initiated STA session of DMA buffers.
+    if (!online) return;
+#else
     if(s_force_online&&!online)return;
     if (!online && status.state != READ_PICO_TRANSFER_STOPPED) return;
+#endif
     time_t now = time(NULL);
     uint64_t interval = online ? CLOCK_ONLINE_INTERVAL : CLOCK_OFFLINE_INTERVAL;
     if (!s_force_online&&now >= (time_t)s_last_sync && s_last_sync && (uint64_t)now - s_last_sync < interval) return;
     s_next_attempt_us = monotonic + CLOCK_RETRY_US;
+#if !KIIKO_BOARD_METALIO47
     if (!online) {
         char ssid[33]; bool configured = false;
         if (read_pico_transfer_get_saved_wifi(ssid, &configured) != ESP_OK || !configured) return;
     }
+#endif
     atomic_store(&s_running, true);
     // 仅对时期间保留任务栈；不创建常驻无线任务或页面缓存。
     // Keep a task stack only during calibration; no permanent radio task or page cache.

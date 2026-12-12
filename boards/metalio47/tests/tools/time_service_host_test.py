@@ -95,19 +95,22 @@ static void reset(void){
  network=(read_pico_transfer_status_t){READ_PICO_TRANSFER_STOPPED,READ_PICO_TRANSFER_MODE_STA,false};
 }
 int main(void){
- reset();app_time_service_poll(false);assert(!jobs&&!s_loaded);app_time_service_poll(true);assert(jobs==1);
+ reset();app_time_service_poll(false);assert(!jobs&&!s_loaded);app_time_service_poll(true);assert(!jobs&&!credential_reads);
+ network=(read_pico_transfer_status_t){READ_PICO_TRANSFER_READY,READ_PICO_TRANSFER_MODE_STA,true};
+ app_time_service_poll(true);assert(jobs==1);
  app_time_service_poll(true);assert(jobs==1);job(NULL);assert(!atomic_load(&s_running));
  app_time_service_poll(true);assert(pmu_syncs==1&&saves==1&&stored==(uint64_t)wall&&jobs==1);
- mono+=3600000000LL;wall+=3600;app_time_service_poll(true);assert(jobs==1); // offline waits6h
+ network.state=READ_PICO_TRANSFER_STOPPED;network.network_ready=false;
+ mono+=3600000000LL;wall+=3600;app_time_service_poll(true);assert(jobs==1);
  network=(read_pico_transfer_status_t){READ_PICO_TRANSFER_READY,READ_PICO_TRANSFER_MODE_STA,true};
  app_time_service_poll(true);assert(jobs==2);job(NULL);app_time_service_poll(true);assert(pmu_syncs==2);
- reset();stored=wall-21600;app_time_service_poll(true);assert(jobs==1); // overdue offline
+ reset();stored=wall-21600;app_time_service_poll(true);assert(!jobs&&!credential_reads); // overdue offline
  reset();stored=wall-21599;app_time_service_poll(true);assert(!jobs);
  for(int state=1;state<=4;++state){reset();network.state=state;network.mode=READ_PICO_TRANSFER_MODE_AP;network.network_ready=true;app_time_service_poll(true);assert(!jobs);}
- reset();creds=false;app_time_service_poll(true);assert(!jobs&&credential_reads==1);app_time_service_poll(true);assert(credential_reads==1);
- reset();task_ok=0;app_time_service_poll(true);assert(!jobs&&!atomic_load(&s_running));
+ reset();creds=false;app_time_service_poll(true);assert(!jobs&&!credential_reads);app_time_service_poll(true);assert(!credential_reads);
+ reset();network=(read_pico_transfer_status_t){READ_PICO_TRANSFER_READY,READ_PICO_TRANSFER_MODE_STA,true};task_ok=0;app_time_service_poll(true);assert(!jobs&&!atomic_load(&s_running));
  task_ok=1;app_time_service_poll(true);assert(!jobs);mono+=CLOCK_RETRY_US;app_time_service_poll(true);assert(jobs==1);
- reset();worker_result=ESP_FAIL;app_time_service_poll(true);job(NULL);app_time_service_poll(true);assert(!pmu_syncs&&!saves&&jobs==1);
+ reset();network=(read_pico_transfer_status_t){READ_PICO_TRANSFER_READY,READ_PICO_TRANSFER_MODE_STA,true};worker_result=ESP_FAIL;app_time_service_poll(true);job(NULL);app_time_service_poll(true);assert(!pmu_syncs&&!saves&&jobs==1);
  pending=wall;app_time_service_poll(false);assert(pending);app_time_service_poll(true);assert(!pending&&pmu_syncs==1&&saves==1);
  // First-setup request runs immediately on a ready STA, once, with normal result handoff.
  reset();stored=wall;mono=0;network=(read_pico_transfer_status_t){READ_PICO_TRANSFER_READY,READ_PICO_TRANSFER_MODE_STA,true};
@@ -120,7 +123,7 @@ int main(void){
  app_time_service_poll(true);assert(!jobs&&app_time_service_online_sync_pending());task_ok=1;app_time_service_poll(true);assert(!jobs);
  mono+=CLOCK_RETRY_US;app_time_service_poll(true);assert(jobs==1);worker_result=ESP_FAIL;job(NULL);app_time_service_poll(true);
  assert(!app_time_service_online_sync_pending()&&!pmu_syncs&&!saves);
- puts("PASS: actual scheduler hourly online/6h offline, idle gating, single temporary worker, AP/upload exclusion, no-credential/OOM/error backoff and real-sync-only PMU/NVS handoff");
+ puts("PASS: actual scheduler hourly online, no offline activation, idle gating, single temporary worker, AP/upload exclusion, no-credential/OOM/error backoff and real-sync-only PMU/NVS handoff");
 }
 '''
 lease=common+r'''

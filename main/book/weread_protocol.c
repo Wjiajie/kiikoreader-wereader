@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  * Protocol details adapted from CrossMux WeReadWebApi (commit efee672).
- * The original notice is in licenses/LICENSE-CrossMux.txt.
+ * The original notice is in licenses/CrossMux-MIT.txt.
  */
 #include "weread_internal.h"
 
@@ -14,6 +14,8 @@
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_rom_md5.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "psa/crypto.h"
 
 static void hex_bytes(const uint8_t *data, unsigned count, char *out) {
@@ -28,8 +30,16 @@ static void hex_bytes(const uint8_t *data, unsigned count, char *out) {
 static void md5(const void *data, size_t length, char out[33]) {
     md5_context_t context;
     uint8_t digest[16];
+    const uint8_t *bytes = data;
     esp_rom_md5_init(&context);
-    esp_rom_md5_update(&context, data, length);
+    /* A multi-megabyte chapter must not occupy a core until the idle watchdog fires. */
+    while (length) {
+        size_t n = length > 32768 ? 32768 : length;
+        esp_rom_md5_update(&context, bytes, n);
+        bytes += n;
+        length -= n;
+        if (length) vTaskDelay(1);
+    }
     esp_rom_md5_final(digest, &context);
     hex_bytes(digest, sizeof(digest), out);
 }
@@ -103,6 +113,7 @@ typedef struct {
 static bool reader_fields_chunk(const char *data, size_t length, void *context) {
     reader_scan_t *scan = context;
     wr_reader_t *reader = scan->reader;
+    if (scan->tail > 512 || length > sizeof(scan->window) - scan->tail - 1) return false;
     memcpy(scan->window + scan->tail, data, length);
     size_t size = scan->tail + length;
     scan->window[size] = 0;
@@ -129,6 +140,7 @@ bool wr_reader(const char *book, const char *chapter, wr_reader_t *reader) {
     bool ok = wr_http_reader_fields(reader->referer + sizeof(WR_HOST)-1, 3*1024*1024,
                                     reader_fields_chunk, scan) && reader->ps[0];
     free(scan);
+    wr_heap_probe("wr_reader:free_scan");
     return ok;
 }
 
@@ -200,6 +212,7 @@ static size_t decode_base64(char *data, size_t length) {
     unsigned bits = 0, accumulator = 0;
     size_t written = 0;
     for (size_t i = 0; i < length; ++i) {
+        if (i && (i % 32768u) == 0) vTaskDelay(1);
         unsigned c = (uint8_t)data[i], value;
         if (c >= 'A' && c <= 'Z') value = c-'A';
         else if (c >= 'a' && c <= 'z') value = c-'a'+26;
@@ -221,7 +234,7 @@ char *wr_chapter_content(const char *book, const char *chapter, const wr_reader_
     static const char *const epub[] = {"/web/book/chapter/e_0", "/web/book/chapter/e_1", "/web/book/chapter/e_3"};
     static const char *const text[] = {"/web/book/chapter/t_0", "/web/book/chapter/t_1"};
     const size_t limit = 6u*1024*1024;
-    size_t n;
+    size_t n = 0;
     char *data = wr_http(epub[0], json, reader->referer, limit, &n);
     if (!data) return NULL;
     *plain = *data == '{' && strstr(data, "\"bookId\"");
@@ -235,14 +248,21 @@ char *wr_chapter_content(const char *book, const char *chapter, const wr_reader_
     for (unsigned i = 1; i < shards; ++i) {
         char *shard = wr_http(endpoints[i], json, reader->referer, limit, &n);
         bool valid = shard_valid(shard, n) && n-32 <= limit-used;
-        char *grown = valid ? heap_caps_realloc(data, used+n-31, MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT) : NULL;
-        if (!grown) { free(shard); free(data); return NULL; }
+        if (!valid) { free(shard); free(data); return NULL; }
+        // Keep the old allocation live until the new buffer is fully initialized.
+        size_t needed = used + (n - 32) + 1;
+        char *grown = heap_caps_malloc(needed, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!grown) { free(shard); free(data); wr_error_set("内存不足，无法合并章节"); return NULL; }
+        memcpy(grown, data, used);
+        free(data);
         data = grown;
         memcpy(data+used, shard+32, n-32);
         used += n-32;
         free(shard);
+        wr_heap_probe("chapter:free_shard");
     }
     if (!restore_order(data, used) || !(*length = decode_base64(data, used))) { free(data); return NULL; }
+    wr_heap_probe("chapter:decoded");
     return data;
 }
 

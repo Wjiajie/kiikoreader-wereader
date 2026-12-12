@@ -1,7 +1,9 @@
 <!-- SPDX-FileCopyrightText: 2026 YIYO-Designer -->
 <!-- SPDX-License-Identifier: LicenseRef-Kiikoread-Personal-Study-1.0 -->
 
-# Metalio S31 0.3.3-rc113 最终版：16 MiB 全闪存包
+# Metalio S31 0.3.3-rc113 历史全闪存包（16 MiB）
+
+> 此镜像早于微信读书按需联网和章节续传更新。获取当前源码对应的应用镜像，请参考 [S31 构建指南](BUILD_METALIO_S31.md)。
 
 此发行版提供针对 Metalio 4.7 V1.5 / ESP32-S31 的 16 MiB 原始闪存镜像。它不是普通应用升级包，只能从闪存地址 `0x0` 写入。
 

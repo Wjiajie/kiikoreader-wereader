@@ -23,7 +23,8 @@ build/
 *.o
 *.a
 *.out
-*.exe # For any host-side utilities compiled on Windows
+*.exe
+*.pdb
 
 # Local full VF used to generate main/assets/builtin.ttf
 tools/fonts/
@@ -35,6 +36,10 @@ tools/buzzer_score_wav
 /flash/sdcard/fonts/
 /flash/read-pico-fonts.zip
 /flash-backups/
+
+# Local device captures and debugging notes can contain account or device data.
+/.capture/
+/.memsearch/
 
 # Per-machine task handoff ledger; protocol lives in docs/HANDOFF.md
 /docs/HANDOFF.local.md

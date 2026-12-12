@@ -9,7 +9,8 @@ English: [README.en.md](README.en.md)
 ## 功能
 
 - 微信读书账户扫码登录、账户状态管理及安全退出。
-- 同步微信读书书架与封面，书架按服务端顺序展示并标识缓存状态。
+- 登录和手动同步只更新书架元数据，支持分类、搜索和排序。缓存单本书时取封面，已有 EPUB 可在本地补缩略图。
+- 登录、同步、缓存或选择联网阅读时尝试连接保存的 Wi-Fi。缓存支持暂停，短时断网自动重连，重启后选择「继续缓存」。
 - 缓存书籍正文与章节图片为本地 EPUB；缓存书籍通过固件原生阅读器打开。
 - 在本地阅读器中上传本地阅读进度、下载云端阅读进度。
 - 对符合条件的微信读书缓存书籍累计阅读时长并通过 Wi-Fi 上报；离线阅读按交互选择连接 Wi-Fi 上报或继续本地阅读。
@@ -19,7 +20,9 @@ English: [README.en.md](README.en.md)
 
 源码索引见 [`docs/SOURCE_LAYOUT.md`](docs/SOURCE_LAYOUT.md)，微信读书模块边界和数据流见 [`docs/WEREAD_ARCHITECTURE.md`](docs/WEREAD_ARCHITECTURE.md)，S31 构建方法见 [`docs/BUILD_METALIO_S31.md`](docs/BUILD_METALIO_S31.md)。
 
-最新源码变更与设备缓存验证结果见 [`docs/CHANGELOG.md`](docs/CHANGELOG.md)。2026-11-16 在 Metalio S31 上完成一本 32 章书籍缓存复测：所有章节完成，58 张远程图片成功下载，1 个相对路径引用被安全过滤。
+首次使用时，在微信读书的账户页扫码登录。同步完成即可浏览书架。选择书籍后点击「缓存书籍」，下载中可以暂停。重启后点击「继续缓存」可从最近保存的章节接着下载。只有确认取消才会清理该书的临时下载。
+
+当前版本的验证范围见 [微信读书验证报告](docs/WEREAD_VERIFICATION.md)，历史变更见 [更新记录](docs/CHANGELOG.md)。
 
 需要 ESP-IDF **v6.1**。在 ESP-IDF 环境中，从仓库根目录构建：
 
@@ -39,9 +42,9 @@ python tools/build_firmware.py --board metalio47 --idf-metalio47 "$IDF_PATH" --p
 - `tools/`：构建、打包及开发检查工具。
 - `docs/`：功能架构、源码地图和构建说明。
 
-## 完整固件刷写包
+## 固件升级
 
-Metalio S31 0.3.3-rc113 最终版 16 MiB 全闪存镜像与 Windows 使用说明见 [`docs/FULL_FLASH_16MB.md`](docs/FULL_FLASH_16MB.md)。镜像从 `0x0` 写入并覆盖整片闪存，会清除设备设置、账户与内部缓存；下载链接和校验文件位于 [GitHub Release](https://github.com/YIYO-Designer/kiikoreader-wereader/releases/latest)。
+本次更新只发布源码。请按 [S31 构建指南](docs/BUILD_METALIO_S31.md) 生成对应版本的应用镜像，升级前核对设备分区。旧版 [16 MiB 全闪存包](docs/FULL_FLASH_16MB.md) 会清除设备配置，不包含本次改动。
 
 ## 许可
 

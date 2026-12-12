@@ -1015,7 +1015,8 @@ esp_err_t read_pico_transfer_sync_time_online(uint32_t *utc_seconds) {
     return sync_time_run(utc_seconds, true, false);
 }
 esp_err_t read_pico_transfer_sync_time_auto(uint32_t *utc_seconds) {
-    return sync_time_run(utc_seconds, false, true);
+    // Recheck STA inside the lease. A disconnect after scheduling must not start a temporary radio.
+    return sync_time_run(utc_seconds, true, true);
 }
 bool read_pico_transfer_take_time_sync(uint32_t *utc_seconds) {
     if (!utc_seconds) return false;
@@ -2266,6 +2267,7 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
     memset(&s_status, 0, sizeof(s_status)); s_status.state = READ_PICO_TRANSFER_STARTING;
     s_stopping = s_upload_active = false;
     s_status.mode = cfg->mode;
+    s_status.network_only = cfg->network_only;
     portEXIT_CRITICAL(&s_lock);
     transfer_credentials_t saved = {0};
     wifi_config_t wifi = {0};
@@ -3963,6 +3965,7 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
     memset(&s_status, 0, sizeof(s_status)); s_status.state = READ_PICO_TRANSFER_STARTING;
     s_stopping = s_upload_active = false;
     s_status.mode = cfg->mode;
+    s_status.network_only = cfg->network_only;
     portEXIT_CRITICAL(&s_lock);
     transfer_credentials_t saved = {0};
     wifi_config_t wifi = {0};

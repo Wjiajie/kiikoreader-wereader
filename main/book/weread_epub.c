@@ -1,4 +1,5 @@
 #include "weread_internal.h"
+#include "weread_checkpoint.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -32,7 +33,7 @@ static char *cache_fetch_chapter(const wr_book_t *book, const wr_chapter_t *chap
     for (unsigned attempt = 0; attempt < 3 && !content && !wr_cancelled(); ++attempt) {
         if (wr_reader(book->id, chapter->id, &reader))
             content = wr_chapter_content(book->id, chapter->id, &reader, plain, size);
-        if (!content && attempt < 2) vTaskDelay(pdMS_TO_TICKS(400u * (attempt + 1)));
+        if (!content && attempt < 2) vTaskDelay(pdMS_TO_TICKS(200u * (attempt + 1)));
     }
     if (!content) {
         if (!wr_cancelled() && !strcmp(wr_error_message(), "操作失败，请检查网络后重试"))
@@ -44,6 +45,7 @@ static char *cache_fetch_chapter(const wr_book_t *book, const wr_chapter_t *chap
     ESP_LOGI("WEREAD", "cache fetch index=%u bytes=%u elapsed_ms=%lld result=1",
              index + 1, (unsigned)*size,
              (long long)((esp_timer_get_time() - started) / 1000));
+    wr_heap_probe("fetch:content");
     return content;
 }
 
@@ -57,13 +59,37 @@ static void le32(uint8_t *dest, uint32_t value) {
     le16(dest+2, value >> 16);
 }
 
+static uint32_t crc_chunked(const uint8_t *data, size_t size) {
+    uint32_t crc = crc32(0, Z_NULL, 0);
+    while (size) {
+        size_t n = size > 32768 ? 32768 : size;
+        crc = crc32(crc, data, n);
+        data += n;
+        size -= n;
+        if (size) vTaskDelay(1);
+    }
+    return crc;
+}
+
+static bool write_chunked(FILE *file, const void *data, size_t size) {
+    const uint8_t *bytes = data;
+    while (size) {
+        size_t n = size > 32768 ? 32768 : size;
+        if (fwrite(bytes, 1, n, file) != n) return false;
+        bytes += n;
+        size -= n;
+        if (size) vTaskDelay(1);
+    }
+    return true;
+}
+
 static bool zip_entry(epub_writer_t *zip, const char *name, const void *data, size_t size) {
     if (zip->count >= ZIP_ENTRY_MAX || size > ZIP_OUTPUT_MAX) return false;
     uint8_t local[30] = {0}, central[46] = {0};
     long offset = ftell(zip->file);
     if (offset < 0) return false;
     unsigned name_size = strlen(name);
-    uint32_t crc = crc32(0, data, size);
+    uint32_t crc = crc_chunked(data, size);
     le32(local, 0x04034b50);
     le16(local+4, 20);
     le32(local+14, crc);
@@ -76,7 +102,7 @@ static bool zip_entry(epub_writer_t *zip, const char *name, const void *data, si
     le32(central+42, offset);
     ++zip->count;
     return fwrite(local, 1, sizeof(local), zip->file) == sizeof(local) &&
-        fwrite(name, 1, name_size, zip->file) == name_size && fwrite(data, 1, size, zip->file) == size &&
+        fwrite(name, 1, name_size, zip->file) == name_size && write_chunked(zip->file, data, size) &&
         fwrite(central, 1, sizeof(central), zip->directory) == sizeof(central) &&
         fwrite(name, 1, name_size, zip->directory) == name_size;
 }
@@ -86,7 +112,7 @@ static bool zip_finish(epub_writer_t *zip) {
     if (start < 0 || size < 0 || fseek(zip->directory, 0, SEEK_SET)) return false;
     uint8_t buffer[1024];
     for (long remaining = size; remaining > 0;) {
-        size_t n = remaining > sizeof(buffer) ? sizeof(buffer) : (size_t)remaining;
+        size_t n = (size_t)remaining > sizeof(buffer) ? sizeof(buffer) : (size_t)remaining;
         if (fread(buffer, 1, n, zip->directory) != n || fwrite(buffer, 1, n, zip->file) != n) return false;
         remaining -= n;
     }
@@ -117,12 +143,46 @@ static bool write_xml(FILE *file, const char *text, size_t size) {
 
 static bool file_entry(epub_writer_t *zip, const char *name, FILE *entry, size_t max) {
     long end = ftell(entry);
-    if (end < 0 || (size_t)end > max || fseek(entry, 0, SEEK_SET)) return false;
-    char *data = heap_caps_malloc((size_t)end+1, MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-    if (!data) return false;
-    bool ok = fread(data, 1, end, entry) == (size_t)end && zip_entry(zip, name, data, end);
-    free(data);
-    return ok;
+    if (end < 0 || (size_t)end > max || (size_t)end > ZIP_OUTPUT_MAX || zip->count >= ZIP_ENTRY_MAX ||
+        fseek(entry, 0, SEEK_SET)) return false;
+    /* Bit 3 stores the CRC after the payload, so a chapter is never loaded whole. */
+    uint8_t local[30] = {0}, central[46] = {0}, desc[16], buffer[1024];
+    long offset = ftell(zip->file);
+    if (offset < 0) return false;
+    unsigned name_size = strlen(name);
+    size_t size = (size_t)end;
+    le32(local, 0x04034b50);
+    le16(local+4, 20);
+    le16(local+6, 8);
+    le16(local+26, name_size);
+    ++zip->count;
+    if (fwrite(local, 1, sizeof(local), zip->file) != sizeof(local) ||
+        fwrite(name, 1, name_size, zip->file) != name_size) return false;
+    uint32_t crc = crc32(0, Z_NULL, 0);
+    unsigned chunks = 0;
+    for (size_t left = size; left;) {
+        size_t n = left > sizeof(buffer) ? sizeof(buffer) : left;
+        if (fread(buffer, 1, n, entry) != n || fwrite(buffer, 1, n, zip->file) != n) return false;
+        crc = crc32(crc, buffer, n);
+        left -= n;
+        if ((++chunks & 7u) == 0u) vTaskDelay(1);
+    }
+    le32(desc, 0x08074b50);
+    le32(desc+4, crc);
+    le32(desc+8, (uint32_t)size);
+    le32(desc+12, (uint32_t)size);
+    le32(central, 0x02014b50);
+    le16(central+4, 20);
+    le16(central+6, 20);
+    le16(central+8, 8);
+    le32(central+16, crc);
+    le32(central+20, (uint32_t)size);
+    le32(central+24, (uint32_t)size);
+    le16(central+28, name_size);
+    le32(central+42, (uint32_t)offset);
+    return fwrite(desc, 1, sizeof(desc), zip->file) == sizeof(desc) &&
+        fwrite(central, 1, sizeof(central), zip->directory) == sizeof(central) &&
+        fwrite(name, 1, name_size, zip->directory) == name_size;
 }
 
 static const char *image_extension(const char *data, size_t length, const char **mime) {
@@ -143,19 +203,29 @@ static bool image_entry(epub_writer_t *zip, FILE *opf, const char *src, size_t s
         else url[used++] = src[i];
     }
     url[used] = 0;
+    wr_heap_probe("image:url_built");
+    // Reject relative paths before allocating an HTTP context. Never treat a root-relative
+    // image as a service request (service requests include account cookies).
+    if (strncmp(url, "https://", 8) && strncmp(url, "http://", 7)) {
+        name[0] = 0;
+        return !wr_cancelled();
+    }
     int64_t image_started = esp_timer_get_time();
     size_t length;
     char *data = NULL;
     for (unsigned attempt = 0; attempt < 3 && !data && !wr_cancelled(); ++attempt) {
         data = wr_http(url, NULL, NULL, 4*1024*1024, &length);
         if (!data && !strcmp(wr_error_message(), "微信读书图片地址不受支持")) break;
-        if (!data && attempt < 2) vTaskDelay(pdMS_TO_TICKS(350u * (attempt + 1)));
+        /* Brief backoff only; long sleeps made illustrated books feel stuck mid-cache. */
+        if (!data && attempt < 2) vTaskDelay(pdMS_TO_TICKS(120u * (attempt + 1)));
+        vTaskDelay(1); /* keep idle/WDT fed between CDN fetches */
     }
     if (!data) {
         ESP_LOGW("WEREAD", "cache image id=%u elapsed_ms=%lld result=0 error=%s", id,
                  (long long)((esp_timer_get_time() - image_started) / 1000), wr_error_message());
         /* CrossMux treats embedded illustrations as best-effort: a transient
          * CDN failure must not discard otherwise complete chapter text. */
+        wr_heap_probe("image:fetch_failed");
         name[0] = 0;
         return !wr_cancelled();
     }
@@ -168,6 +238,7 @@ static bool image_entry(epub_writer_t *zip, FILE *opf, const char *src, size_t s
              (unsigned)length, (long long)((esp_timer_get_time() - image_started) / 1000), ok);
     if (!ext) name[0] = 0;
     free(data);
+    wr_heap_probe("image:free_data");
     if (!ok) wr_error_set("缓存失败：图片写入 EPUB 失败");
     return ok;
 }
@@ -228,6 +299,8 @@ static bool gif_source(const char *src, size_t size) {
 }
 
 static bool rewrite_chapter(FILE *output, FILE *opf, epub_writer_t *zip, const char *data, bool plain, unsigned *image_id) {
+    unsigned steps = 0;
+    wr_heap_probe("rewrite:enter");
     if (fputs("<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>", output) == EOF) return false;
     if (plain) {
         const char *line = data;
@@ -246,12 +319,16 @@ static bool rewrite_chapter(FILE *output, FILE *opf, epub_writer_t *zip, const c
             line += length;
             while (*line == '\r' || *line == '\n') { ++line; ++offset; }
             if (fputs("</p>",output) == EOF) return false;
+            /* Yield sparsely so IDLE WDT stays happy without dragging plain text. */
+            if ((++steps % 64u) == 0u) { vTaskDelay(1); wr_heap_probe("rewrite:plain"); }
         }
     } else {
         const char *p = strcasestr(data, "<body");
         if (p) { p = tag_end(p); if (p) ++p; }
         if (!p) p = data;
         unsigned offset = utf16_at(data,p-data);
+        unsigned images = 0;
+        int64_t last_yield_us = esp_timer_get_time();
         while (*p && !wr_cancelled()) {
             if (!strncasecmp(p, "</body", 6)) break;
             bool image = !strncasecmp(p,"<img",4) && (isspace((unsigned char)p[4]) || p[4] == '>');
@@ -268,23 +345,35 @@ static bool rewrite_chapter(FILE *output, FILE *opf, epub_writer_t *zip, const c
                     continue;
                 }
                 if (src) {
+                    wr_heap_probe("rewrite:before_image");
                     if (!image_entry(zip, opf, src, length, (*image_id)++, name)) return false;
+                    wr_heap_probe("rewrite:after_image");
                     if (name[0] && fprintf(output, "<img src=\"%s\"/>", name) < 0) return false;
+                    ++images;
+                    /* Yield by wall time, not every image — keeps CDN pipeline moving. */
+                    if ((esp_timer_get_time() - last_yield_us) >= 200000) {
+                        vTaskDelay(1);
+                        last_yield_us = esp_timer_get_time();
+                    }
                 }
                 offset += utf16_at(p,end+1-p);
                 p = end+1;
             } else if (*p == '<') {
                 const char *end = tag_end(p);
-                if (!end || fwrite(p,1,end+1-p,output) != (size_t)(end+1-p)) return false;
+                if (!end || !write_chunked(output, p, (size_t)(end+1-p))) return false;
                 offset += utf16_at(p,end+1-p);
                 p = end+1;
+                if ((++steps % 128u) == 0u) { vTaskDelay(1); wr_heap_probe("rewrite:tag"); }
             } else {
                 size_t n = strcspn(p,"<");
-                if (!marker(output,offset) || fwrite(p,1,n,output) != n) return false;
+                if (!marker(output,offset) || !write_chunked(output, p, n)) return false;
                 offset += utf16_at(p,n);
                 p += n;
+                if ((++steps % 128u) == 0u) { vTaskDelay(1); wr_heap_probe("rewrite:text"); }
             }
         }
+        (void)images;
+        wr_heap_probe("rewrite:exit");
     }
     return !wr_cancelled() && fputs("</body></html>", output) != EOF;
 }
@@ -319,7 +408,7 @@ static struct {
     int64_t expires;
 } s_chapter_cache;
 
-static wr_chapter_t *get_chapters(const wr_book_t *book, unsigned *count) {
+static wr_chapter_t *get_chapters(const wr_book_t *book, unsigned *count, bool for_cache) {
     int64_t started = esp_timer_get_time();
     char query[100];
     *count = 0;
@@ -366,7 +455,7 @@ static wr_chapter_t *get_chapters(const wr_book_t *book, unsigned *count) {
         ++*count;
     }
     cJSON_Delete(toc);
-    if (result && owner[0]) {
+    if (!for_cache && result && owner[0]) {
         wr_chapter_t *saved = heap_caps_malloc(*count * sizeof(*saved), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (saved) {
             memcpy(saved, result, *count * sizeof(*saved));
@@ -384,30 +473,32 @@ static wr_chapter_t *get_chapters(const wr_book_t *book, unsigned *count) {
     return result;
 }
 
-static bool package_book(const wr_book_t *book, FILE *target, const wr_chapter_t *chapters, unsigned count) {
+static bool package_book(const wr_book_t *book, wr_download_t *task, const wr_chapter_t *chapters, unsigned count) {
     static const char container[] = "<?xml version=\"1.0\"?><container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"book.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>";
     static const char type[] = "application/epub+zip";
-    FILE *central = fopen(WR_DIR "/central.part", "w+b");
-    FILE *opf = fopen(WR_DIR "/opf.part", "w+b");
-    FILE *nav = fopen(WR_DIR "/nav.part", "w+b");
-    if (central) (void)setvbuf(central, NULL, _IOFBF, 4096);
-    if (opf) (void)setvbuf(opf, NULL, _IOFBF, 2048);
-    if (nav) (void)setvbuf(nav, NULL, _IOFBF, 2048);
-    epub_writer_t zip = {.file=target, .directory=central};
-    bool ok = central && opf && nav && zip_entry(&zip, "mimetype", type, sizeof(type)-1) &&
-        zip_entry(&zip, "META-INF/container.xml", container, sizeof(container)-1);
-    if (ok) ok = fputs("<package version=\"3.0\" xmlns=\"http://www.idpf.org/2007/opf\" unique-identifier=\"book\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"book\">", opf) != EOF &&
-        write_xml(opf, book->id, strlen(book->id)) && fputs("</dc:identifier><dc:title>", opf) != EOF &&
-        write_xml(opf, book->title, strlen(book->title)) && fputs("</dc:title><dc:creator>", opf) != EOF &&
-        write_xml(opf, book->author, strlen(book->author)) &&
-        fputs("</dc:creator><dc:language>zh</dc:language></metadata><manifest><item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>", opf) != EOF &&
-        fputs("<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><body><nav epub:type=\"toc\"><ol>", nav) != EOF;
-    if (ok && book->cover[0]) {
-        char name[40];
-        ok = image_entry(&zip, opf, book->cover, strlen(book->cover), 0, name);
+    FILE *target = task->stream[WR_BOOK_FILE], *central = task->stream[WR_CENTRAL];
+    FILE *opf = task->stream[WR_OPF], *nav = task->stream[WR_NAV];
+    epub_writer_t zip = {.file=target, .directory=central, .count=(uint16_t)task->state.entries};
+    char scratch[WR_PATH];
+    if (!wr_download_path(task, WR_CHAPTER, scratch)) return false;
+    bool ok = true;
+    if (!task->state.done) {
+        ok = zip_entry(&zip, "mimetype", type, sizeof(type)-1) &&
+            zip_entry(&zip, "META-INF/container.xml", container, sizeof(container)-1);
+        if (ok) ok = fputs("<package version=\"3.0\" xmlns=\"http://www.idpf.org/2007/opf\" unique-identifier=\"book\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"book\">", opf) != EOF &&
+            write_xml(opf, book->id, strlen(book->id)) && fputs("</dc:identifier><dc:title>", opf) != EOF &&
+            write_xml(opf, book->title, strlen(book->title)) && fputs("</dc:title><dc:creator>", opf) != EOF &&
+            write_xml(opf, book->author, strlen(book->author)) &&
+            fputs("</dc:creator><dc:language>zh</dc:language></metadata><manifest><item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>", opf) != EOF &&
+            fputs("<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><body><nav epub:type=\"toc\"><ol>", nav) != EOF;
+        if (ok && book->cover[0]) {
+            char name[40];
+            ok = image_entry(&zip, opf, book->cover, strlen(book->cover), 0, name);
+        }
     }
-    unsigned image_id = 1;
-    for (unsigned i = 0; ok && i < count && !wr_cancelled(); ++i) {
+    unsigned image_id = task->state.next_image;
+    wr_work_progress(task->state.done, count);
+    for (unsigned i = task->state.done; ok && i < count && !wr_cancelled(); ++i) {
         int64_t chapter_started = esp_timer_get_time();
         size_t size = 0;
         bool plain = false;
@@ -427,14 +518,21 @@ static bool package_book(const wr_book_t *book, FILE *target, const wr_chapter_t
         }
         char name[40];
         snprintf(name, sizeof(name), "c%u.xhtml", i);
-        FILE *chapter = fopen(WR_DIR "/chapter.part", "w+b");
+        FILE *chapter = fopen(scratch, "w+b");
         if (chapter) (void)setvbuf(chapter, NULL, _IOFBF, 4096);
-        ok = chapter && !memchr(content, 0, size) && rewrite_chapter(chapter, opf, &zip, content, plain, &image_id) &&
-            file_entry(&zip, name, chapter, HTML_TEXT_MAX_BYTES) &&
+        wr_heap_probe("package:after_fopen");
+        const bool rewritten = chapter && !memchr(content, 0, size) &&
+            rewrite_chapter(chapter, opf, &zip, content, plain, &image_id);
+        wr_heap_probe("package:after_rewrite");
+        const bool entered = rewritten && file_entry(&zip, name, chapter, HTML_TEXT_MAX_BYTES);
+        wr_heap_probe("package:after_file_entry");
+        ok = entered &&
             fprintf(opf,"<item id=\"c%u\" href=\"%s\" media-type=\"application/xhtml+xml\"/>",i,name) >= 0 &&
             fprintf(nav,"<li><a href=\"%s\">",name) >= 0 && write_xml(nav,chapters[i].title,strlen(chapters[i].title)) &&
             fputs("</a></li>",nav) != EOF;
-        if (chapter) fclose(chapter);
+        wr_heap_probe("package:after_manifest");
+        if (chapter && fclose(chapter)) ok = false;
+        wr_heap_probe("package:after_fclose");
         ESP_LOGI("WEREAD", "cache chapter book=%s index=%u/%u html_bytes=%u elapsed_ms=%lld result=%d",
                  book->id, i+1, count, (unsigned)size,
                  (long long)((esp_timer_get_time()-chapter_started)/1000), ok);
@@ -442,7 +540,12 @@ static bool package_book(const wr_book_t *book, FILE *target, const wr_chapter_t
             wr_error_set("缓存失败：章节内容处理或图片下载失败");
         if (!ok) ESP_LOGE("WEREAD","cache package failed book=%s chapter=%u title=%s error=%s",book->id,i,chapters[i].title,wr_error_message());
         free(content);
-        wr_work_progress(i+1, count);
+        wr_heap_probe("package:free_content");
+        if (ok && !wr_checkpoint_save(task, i+1, zip.count, image_id)) {
+            wr_error_set(errno == ENOSPC ? "SD 卡空间不足" : "无法保存缓存进度，请检查 SD 卡");
+            ok = false;
+        }
+        if (ok) wr_work_progress(i+1, count);
         /* Let idle/UI and watchdog service run between CPU-heavy chapter conversions. */
         vTaskDelay(1);
     }
@@ -454,42 +557,49 @@ static bool package_book(const wr_book_t *book, FILE *target, const wr_chapter_t
             file_entry(&zip, "nav.xhtml", nav, HTML_TEXT_MAX_BYTES) && zip_finish(&zip);
     } else ok = false;
 cleanup:
-    if (nav) fclose(nav);
-    if (opf) fclose(opf);
-    if (central) fclose(central);
-    unlink(WR_DIR "/chapter.part");
-    unlink(WR_DIR "/central.part");
-    unlink(WR_DIR "/opf.part");
-    unlink(WR_DIR "/nav.part");
+    unlink(scratch);
     return ok;
 }
 
-bool wr_cache(const wr_book_t *book, const char *path) {
+bool wr_cache(const wr_book_t *book, const char *path, uint32_t library) {
     if (access(path, F_OK) == 0) {
         book_epub_t *existing=NULL;
         bool valid=book_epub_open(path,&existing)==ESP_OK && book_epub_chapter_count(existing)>0;
         book_epub_close(existing);
-        if (valid) return true;
-        ESP_LOGW("WEREAD","remove invalid cached epub book=%s path=%s",book->id,path);
-        if (unlink(path) && errno!=ENOENT) { wr_error_set("缓存失败：旧缓存损坏且无法从 SD 卡删除"); return false; }
+        if (valid) { (void)wr_checkpoint_remove(library, book->id); return true; }
+        // A transient I/O or allocation failure must never erase an existing book.
+        wr_error_set("已有书籍无法校验，请检查 SD 卡或移走损坏文件");
+        return false;
     }
+    // Resuming always requires a fresh server directory, even inside the progress cache TTL.
+    free(s_chapter_cache.items);
+    memset(&s_chapter_cache, 0, sizeof(s_chapter_cache));
     unsigned count;
-    wr_chapter_t *chapters = get_chapters(book, &count);
+    wr_chapter_t *chapters = get_chapters(book, &count, true);
     if (!chapters) {
         if (strcmp(wr_error_message(), "操作失败，请检查网络后重试")) return false;
         wr_error_set("缓存失败：章节目录获取失败");
         return false;
     }
-    char temp[WR_PATH+8];
-    snprintf(temp, sizeof(temp), "%s.part", path);
-    FILE *file = fopen(temp, "w+b");
-    if (file) (void)setvbuf(file, NULL, _IOFBF, 8192);
-    if (!file) { wr_error_set("缓存失败：无法在 SD 卡创建临时书籍文件"); ESP_LOGE("WEREAD","cache temp open failed book=%s path=%s errno=%d",book->id,temp,errno); }
-    bool ok = file && package_book(book, file, chapters, count) && !fflush(file) && !fsync(fileno(file));
-    if (!ok && strcmp(wr_error_message(), "操作失败，请检查网络后重试") && !wr_cancelled()) {
-        /* Preserve a more precise HTTP/image error supplied by a lower layer. */
-    } else if (!ok && !wr_cancelled()) wr_error_set(file ? "缓存失败：章节处理或 SD 卡写入失败" : "缓存失败：无法在 SD 卡创建临时书籍文件");
-    if (file && fclose(file)) ok = false;
+    uint32_t toc = crc32(0, (const uint8_t *)chapters, count * sizeof(*chapters));
+    wr_download_t task;
+    bool changed;
+    if (!wr_checkpoint_open(&task, library, book->id, toc, count, &changed)) {
+        if (changed) wr_cache_changed();
+        wr_error_set(changed ? "书籍目录已更新，请重新缓存" : "无法打开下载文件，请检查 SD 卡");
+        free(chapters);
+        return false;
+    }
+    char temp[WR_PATH];
+    FILE *file = task.stream[WR_BOOK_FILE];
+    bool ok = wr_download_path(&task, WR_BOOK_FILE, temp) && package_book(book, &task, chapters, count) &&
+              !fflush(file) && !fsync(fileno(file));
+    if (!wr_checkpoint_close(&task)) ok = false;
+    if (!ok && !wr_cancelled()) {
+        if (errno == ENOSPC) wr_error_set("SD 卡空间不足，已保留缓存进度");
+        else if (!strcmp(wr_error_message(), "操作失败，请检查网络后重试"))
+            wr_error_set("章节处理或 SD 卡写入失败");
+    }
     if (ok && !wr_cancelled()) {
         book_epub_t *epub = NULL;
         ok = book_epub_open(temp, &epub) == ESP_OK && book_epub_chapter_count(epub) == count;
@@ -497,8 +607,9 @@ bool wr_cache(const wr_book_t *book, const char *path) {
         if (ok && rename(temp, path) != 0) { ok = false; wr_error_set("缓存失败：SD 卡无法保存书籍文件"); }
         else if (!ok && !wr_cancelled()) wr_error_set("缓存失败：下载后的 EPUB 校验失败");
     } else ok = false;
-    if (!ok) unlink(temp);
+    if (ok) (void)wr_checkpoint_remove(library, book->id);
     free(chapters);
+    wr_heap_probe("wr_cache:free_chapters");
     return ok;
 }
 
@@ -533,7 +644,7 @@ bool wr_progress(const wr_book_t *book, const char *path, bool upload, const cha
     }
     unsigned count, offset = 0, pct = 0;
     wr_chapter_t remote;
-    wr_chapter_t *chapters = get_chapters(book,&count);
+    wr_chapter_t *chapters = get_chapters(book,&count, false);
     if (!chapters) {
         const char *detail = wr_error_message();
         if (why) *why = detail && *detail ? detail : "无法获取云端章节列表";
