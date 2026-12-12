@@ -79,6 +79,7 @@ static void ui_fill_rect_fast(EpdRect r,int color,uint8_t *fb){epd_fill_rect(r,c
 static void epd_fill_circle(int x,int y,int radius,int color,uint8_t *fb){(void)x;(void)y;(void)radius;(void)color;(void)fb;}
 static void epd_draw_circle(int x,int y,int radius,int color,uint8_t *fb){epd_fill_circle(x,y,radius,color,fb);}
 static void ui_fill_round_rect(uint8_t *fb,EpdRect r,int radius,int color){(void)fb;(void)radius;(void)color;assert(r.x>=0&&r.x+r.width<=684&&r.y>=0);
+ last_box=r; // Direct fixed-font labels use the containing card, without a ui_text_box call.
  if(reading_probe&&r.width==69&&r.height==39)++reading_switches;
  if(image_probe&&r.width==69&&r.height==39){assert(image_text_count==2);for(unsigned i=0;i<2;++i)assert(image_text_boxes[i].y+image_text_boxes[i].height<=r.y || image_text_boxes[i].x+image_text_boxes[i].width+12<=r.x);++image_switches;}
 }
@@ -87,7 +88,6 @@ static void ui_draw_icon(uint8_t *fb,int x,int y,int px,int icon,int color){(voi
 static void copy_text(char *to,size_t cap,const char *from){snprintf(to,cap,"%s",from);}
 static int app_settings_book_weight_fine(void){return 2;}
 #define APP_BOOK_WEIGHT_FINE_MAX 32
-static bool app_settings_book_vertical(void){return true;}
 static bool app_settings_book_fonts(void){return true;}
 static bool app_settings_book_antialias(void){return true;}
 static unsigned rule_style=2;
@@ -95,22 +95,28 @@ static unsigned app_settings_book_reading_line(void){return rule_style;}
 static bool rule_full;
 static bool app_settings_book_reading_line_full(void){return rule_full;}
 static int app_settings_book_reading_line_offset(void){return 0;}
-static void draw_sheet_back(uint8_t *fb,int top){(void)fb;(void)top;}
-static const char *ttf_font_display_name(void){return "测试字体的名称";}
+static bool app_settings_book_vertical(void){return true;}
 static unsigned app_settings_reader_full_pages(void){return 15;}
-static unsigned app_settings_reader_turn_effect(void){return 1;}
+static uint8_t app_settings_reader_turn_effect(void){return 1;}
 static bool app_settings_reader_vertical_turn(void){return true;}
-static bool app_settings_reader_power_turn(void){return true;}
 static bool app_settings_reader_default_fullscreen(void){return true;}
 static bool app_settings_reader_immersive(void){return false;}
 static bool app_settings_reader_hide_images(void){return false;}
+static int s_rc_tab;
+static struct { bool running; } s_rc_auto;
+enum { READER_AUTO_MIN_SECONDS=1, READER_AUTO_MAX_SECONDS=120 };
+static int app_settings_reader_controls(void){return 0;}
+static unsigned reader_controls_seconds(int settings){(void)settings;return 15;}
+static void ui_text_set_system_scale(bool enabled){scaling=enabled;}
+static void draw_sheet_back(uint8_t *fb,int top){(void)fb;(void)top;}
+static const char *ttf_font_display_name(void){return "测试字体的名称";}
 '''
 unit+=function('ui_text_box',kit).replace('void ui_text_box(', 'static void actual_text_box(')+'\n'
 unit+=r'''
 static void ui_text_box(uint8_t *fb,EpdRect box,int px,const char *text,enum EpdFontFlags align,bool inv){
  assert(box.x>=0&&box.y>=0&&box.x+box.width<=684&&box.y+box.height<=1216);
  if(reading_probe){
-  static const char *const labels[]={"自动全刷","翻页效果","翻页模式","电源键翻页","默认全屏","全屏沉浸","关闭书内图片","竖排（从右到左）","按键控制"};
+  static const char *const labels[]={"全刷间隔","翻页效果","翻页间隔","自动翻页","默认全屏","全屏沉浸","显示书内图片","竖排（右至左）","按键控制"};
   for(unsigned i=0;i<9;++i)if(!strcmp(text,labels[i])){assert(!(reading_labels&(1u<<i)));reading_labels|=1u<<i;}
  }
  if(image_probe){assert(image_text_count<2);image_text_boxes[image_text_count++]=box;}
@@ -129,10 +135,14 @@ static void draw_reading_font_name(uint8_t *fb,EpdRect box,const char *text){
  actual_reading_font_name(fb,box,text);assert(selected_slot==old_slot&&antialias==old_aa);
 }
 '''
+controls = ROOT/'main/apps/book_reader_controls_ui.inc'
+for name in ('rc_root_top','rc_tab_rect','rc_grid_rect'):
+    unit+=function(name,controls)+'\n'
+if 's_fonts_reload_pending' in function('draw_font_settings', book):
+    unit+='static bool s_fonts_reload_pending,s_book_fonts_pending_value;\n'
 unit+=function('draw_sheet',book)+'\n'
 for name in ('reader_ui_extra','reader_font_top','reader_font_card','reader_slider_rect',
-             'draw_pill_slider','draw_font_pair','reading_setting_rect','reading_settings_top',
-             'reading_toggle_rect','draw_reading_switch','draw_reading_card','draw_reading_toggle'):
+             'draw_pill_slider','draw_font_pair','reading_settings_top','draw_reading_switch'):
     unit+=function(name,book)+'\n'
 for name in ['s_font_card','s_weight_card','s_bookfont_card','s_layout_card','s_rule_card','s_antialias_card']:
     unit+=re.search(r'^#define '+name+r' .*',s,re.M)[0]+'\n'
@@ -142,14 +152,19 @@ for name in ['s_rule_offset_up','s_rule_offset_reset','s_rule_offset_down']:
 for name in ['rule_style_rect','rule_span_rect','draw_rule_settings']:
     unit+=function(name,book)+'\n'
 unit+=function('reader_weight_value',book)+'\n'
-unit+=function('draw_font_settings',book)+'\n'+function('draw_reading_settings',book)+'\n'
+for name in ('rc_done_rect','rc_effect_rect','rc_refresh_rect','rc_auto_card','rc_interval_rect',
+             'rc_display_rect','rc_text','rc_card','rc_done','rc_link','rc_toggle_card',
+             'rc_draw_settings','rc_draw_display'):
+    unit+=function(name,controls)+'\n'
+unit+=function('draw_reading_settings',book)+'\n'
+unit+=function('draw_font_settings',book)+'\n'
 unit+=function('reader_font_picker_top',book)+'\n'+function('reader_font_pick_rect',book)+'\n'
 unit+='static bool s_bookmark_edit;\n'+function('bookmark_row_step',book)+'\n'+function('bookmark_rows',book)+'\n'+function('bookmark_row_rect',book)+'\n'
 unit+=r'''
 static bool overlap(EpdRect a,EpdRect b){return a.x<b.x+b.width&&b.x<a.x+a.width&&a.y<b.y+b.height&&b.y<a.y+a.height;}
 int main(void){uint8_t fb[1]={0};
  for(face=0;face<3;++face)for(scale=100;scale<=200;scale+=10){
-   image_probe=KIIKO_BOARD_METALIO47;image_text_count=0;draw_reading_toggle(fb,2,"关闭书内图片","跳过正文插图，保留原书文件",true);image_probe=false;
+   scaling=true;
    draw_font_settings(fb);assert(!antialias&&selected_slot==2);
    for(int style=0;style<3;++style)for(int full=0;full<2;++full){
     rule_style=style;rule_full=full;rule_probe=true;draw_rule_settings(fb);rule_probe=false;
@@ -159,17 +174,28 @@ int main(void){uint8_t fb[1]={0};
    }
    EpdRect rule_controls[]={rule_style_rect(0),rule_style_rect(1),rule_style_rect(2),rule_span_rect(0),rule_span_rect(1),s_rule_offset_up,s_rule_offset_reset,s_rule_offset_down,{36,1113,612,72}};
    for(unsigned i=0;i<sizeof(rule_controls)/sizeof(rule_controls[0]);++i)for(unsigned j=0;j<i;++j)assert(!overlap(rule_controls[i],rule_controls[j]));
-   for(int i=0;i<6;++i){EpdRect a=reader_font_card(i);assert(a.y>=reader_font_top()+100&&a.y+a.height<1141);for(int j=0;j<i;++j)assert(!overlap(a,reader_font_card(j)));}
+   // The font panel renders two font selectors and two switches.
+   for(int i=0;i<4;++i){EpdRect a=reader_font_card(i);assert(a.y>=reader_font_top()+100&&a.y+a.height<1141);for(int j=0;j<i;++j)assert(!overlap(a,reader_font_card(j)));}
    EpdRect slider=reader_slider_rect(0);assert(slider.y>reader_font_top()+100&&slider.y+slider.height<reader_font_card(0).y);
    int top=reading_settings_top();
-   reading_labels=reading_switches=0;reading_probe=true;draw_reading_settings(fb);reading_probe=false;assert(reading_labels==511&&reading_switches==5&&reading_settings_top()==top);
-   for(int i=0;i<9;++i){EpdRect a=reading_setting_rect(i);assert(a.width==(i==8?612:298)&&a.y>=top+110&&a.y+a.height<=1141);for(int j=0;j<i;++j)assert(!overlap(a,reading_setting_rect(j)));}
-   EpdRect first=reading_setting_rect(4),second=reading_setting_rect(5),last=reading_setting_rect(8);
-   assert(first.x==36&&second.x==350&&first.y==second.y&&last.x==36&&last.width==612);
+   for(int i=0;i<3;++i){EpdRect r=rc_tab_rect(i);assert(r.y>top&&r.y+r.height<=rc_grid_rect(0).y);if(i)assert(!overlap(r,rc_tab_rect(i-1)));}
+   for(int i=0;i<4;++i){EpdRect r=rc_grid_rect(i);assert(r.x>=0&&r.x+r.width<=UI_LOCK_WIDTH&&r.y+r.height<=UI_LOCK_HEIGHT);for(int j=0;j<i;++j)assert(!overlap(r,rc_grid_rect(j)));}
+   reading_labels=reading_switches=0;reading_probe=true;
+   for(s_rc_tab=0;s_rc_tab<3;++s_rc_tab){draw_reading_settings(fb);assert(!scaling);}
+   rc_draw_display(fb);assert(!scaling);
+   reading_probe=false;assert(reading_labels==511&&reading_switches==5);
+   for(int i=0;i<4;++i){
+      EpdRect r=rc_display_rect(i);
+      assert(r.width==298&&r.x>=0&&r.x+r.width<=UI_LOCK_WIDTH&&r.y>=740&&r.y+r.height<=rc_done_rect().y);
+      for(int j=0;j<i;++j)assert(!overlap(r,rc_display_rect(j)));
+   }
+   image_probe=true;image_text_count=0;
+   rc_toggle_card(fb,rc_display_rect(2),"显示书内图片",true);
+   image_probe=false;
    for(int i=0;i<9;++i){EpdRect a=reader_font_pick_rect(i);assert(a.y>reader_font_picker_top()+120&&a.y+a.height<1141);for(int j=0;j<i;++j)assert(!overlap(a,reader_font_pick_rect(j)));}
    for(int edit=0;edit<2;++edit){s_bookmark_edit=edit;assert(bookmark_rows()>=3);for(int row=0;row<bookmark_rows();++row){EpdRect a=bookmark_row_rect(row);assert(a.y+a.height<=560+(edit?520:600));if(row)assert(!overlap(a,bookmark_row_rect(row-1)));}}
  }
- assert(glyphs>500&&image_switches==(KIIKO_BOARD_METALIO47?33u:0u));
+ assert(glyphs>500&&image_switches==33u);
  scaling=false;scale=200;assert(ui_text_effective_px(30)==32);
  puts("PASS: 100–200% native glyph bounds for 3 font metrics, paired sheet/sliders/switches and shared hits, expanded font grid and bookmark rows; body scaling isolated");
 }

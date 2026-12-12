@@ -11,6 +11,7 @@ unit=(ROOT/'components/read_pico_pmu/include/power_double_click.h').read_text().
 #define ESP_OK 0
 #define ESP_ERR_INVALID_STATE -2
 #define pdMS_TO_TICKS(x) (x)
+static void battery_reset(void){}
 #define portENTER_CRITICAL(x) ((void)(x))
 #define portEXIT_CRITICAL(x) ((void)(x))
 enum {READ_PICO_PMU_KEY_NONE,READ_PICO_PMU_KEY_SHORT,READ_PICO_PMU_KEY_LONG};

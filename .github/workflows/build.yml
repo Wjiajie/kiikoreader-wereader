@@ -27,6 +27,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/kiiko-tls-python"
           "$RUNNER_TEMP/kiiko-tls-python/bin/python" -m pip install cryptography==50.0.2
           "$RUNNER_TEMP/kiiko-tls-python/bin/python" tools/ota_tls_host_test.py
+          python3 tools/weread_contract_test.py
           python3 tools/pr59_driver_baseline_host_test.py
           python3 tools/board_layer_host_test.py
           python3 tools/board_selection_host_test.py
@@ -113,7 +114,11 @@ jobs:
           python3 tools/reader_spacing_host_test.py
           python3 tools/test_book_toc.py
           node tools/flasher_integrity_host_test.cjs
-          node tools/metalio_direct_install_host_test.cjs
+          if [[ -f flash/metalio-flash-core.js || -f flash/metalio-installer.js ]]; then
+            node tools/metalio_direct_install_host_test.cjs
+          else
+            echo "::notice::Standalone checkout without the optional web installer (flash/)."
+          fi
           python3 tools/vertical_punctuation_host_test.py
           python3 tools/vertical_number_host_test.py
 

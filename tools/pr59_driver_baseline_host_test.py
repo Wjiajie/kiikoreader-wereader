@@ -11,5 +11,9 @@ overrides=j.get('approved_overrides',{})
 assert set(overrides)<=set(j['sha256'])
 for name,digest in j['sha256'].items():
     expected=overrides[name]['sha256'] if name in overrides else digest
-    assert hashlib.sha256((SOURCE/name).read_bytes()).hexdigest()==expected,name
+    data=(SOURCE/name).read_bytes()
+    # Compare repository text as LF on Windows too. Binary assets are byte-exact.
+    if Path(name).suffix not in ('.pdf', '.ots') and b'\0' not in data:
+        data=data.replace(b'\r\n',b'\n')
+    assert hashlib.sha256(data).hexdigest()==expected,name
 print('PASS:',len(j['sha256'])-len(overrides),'PR59 driver/config/waveform files and',len(overrides),'explicitly approved overrides match')

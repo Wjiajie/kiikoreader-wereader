@@ -19,6 +19,12 @@ unit = r'''
 #include <string.h>
 #include <stdio.h>
 typedef int esp_err_t;
+static const char *ttf_font_path(void){return "/font.ttf";}
+#define TAG "app_loop"
+#define ESP_LOGI(tag, fmt, ...) do { (void)(tag); if (0) printf((fmt), ##__VA_ARGS__); } while (0)
+#define ESP_LOGW ESP_LOGI
+static const char *esp_err_to_name(int e){(void)e;return "error";}
+
 enum {ESP_OK,ESP_ERR_NOT_FINISHED,ESP_ERR_INVALID_STATE,ESP_FAIL};
 enum {READ_PICO_TRANSFER_STOPPED,READ_PICO_TRANSFER_READY,READ_PICO_TRANSFER_UPLOADING};
 #define pdMS_TO_TICKS(x) (x)

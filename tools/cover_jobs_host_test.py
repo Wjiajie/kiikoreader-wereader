@@ -3,8 +3,10 @@
 SPDX-License-Identifier: Apache-2.0
 """
 from pathlib import Path
-import subprocess,tempfile
+import json,subprocess,tempfile
 root=Path(__file__).resolve().parents[1]
+marker=root/'.kiiko-source-view.json'
+s31=marker.exists() and json.loads(marker.read_text())['board']=='metalio47'
 unit=r'''
 #include <assert.h>
 #include <stdio.h>
@@ -112,14 +114,19 @@ int main(void){
  generation=book_cover_jobs_begin();q=request("N");q.list=true;q.width=51;q.height=70;
  assert(book_cover_jobs_submit(generation,0,&q));run();old_writes=writes;before_fonts=fonts;
  assert(book_cover_jobs_take(generation,0,&result)==0&&fonts==before_fonts+1);run();
- assert(book_cover_jobs_take(generation,0,&result)==1&&result.width==51&&result.height==70&&result.pixels[0]==33&&writes==old_writes+1);free(result.pixels);
+ assert(book_cover_jobs_take(generation,0,&result)==1&&result.width==51&&result.height==70&&result.pixels[0]==33);
+#if KIIKO_BOARD_METALIO47
+ // S31 must retry artwork after a transient decode failure, even in compact lists.
+ assert(result.generated && writes==old_writes && jpeg_cancels>0);
+#else
+ assert(writes==old_writes+1);
+#endif
+ free(result.pixels);
  assert(book_cover_jobs_quiesce(0));free(s_jobs);s_jobs=NULL;assert(!live);
  puts("PASS: real bounded cover worker has no UI IO on queue/poll, packed hits skip gray/decode, stale generations and media cancellation discard results, UI-only auto glyphs, transient fallback not cached, all9 slots and OOM/task failures release resources");
 }
 '''
-if (root/'.kiiko-source-view.json').exists() and __import__('json').loads((root/'.kiiko-source-view.json').read_text())['board']=='metalio47':
- unit=unit.replace(' puts("PASS:', ' assert(jpeg_cancels>0);\n puts("PASS:')
 with tempfile.TemporaryDirectory(prefix='kiiko-cover-jobs-') as folder:
  c=Path(folder)/'test.c';binary=Path(folder)/'test';c.write_text(unit)
- subprocess.run(['cc','-std=gnu11','-Wall','-Wextra','-Werror','-g','-fsanitize=address,undefined','-I'+str(root/'main/book'),'-I'+str(root/'main/ui'),str(c),str(root/'main/ui/ui_image_dither.c'),'-o',str(binary)],check=True)
+ subprocess.run(['cc',f'-DKIIKO_BOARD_METALIO47={int(s31)}','-std=gnu11','-Wall','-Wextra','-Werror','-g','-fsanitize=address,undefined','-I'+str(root/'main/book'),'-I'+str(root/'main/ui'),str(c),str(root/'main/ui/ui_image_dither.c'),'-o',str(binary)],check=True)
  subprocess.run([str(binary)],check=True)

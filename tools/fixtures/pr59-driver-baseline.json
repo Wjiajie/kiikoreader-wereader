@@ -220,8 +220,11 @@
   },
   "approved_overrides": {
     "boards/pico/src/main/sleep.c": {
-      "sha256": "7c6b16ce79b251024c4170f690e52fba23ff96b0b67a9710fc83b1bfe3c1a411",
-      "user_decision": "用户2026-11-04要求Pico四种锁屏样式一起优化且保留保护：正常锁屏/浅睡解锁单次GC16、页面恢复后重启网络，拼贴提示只局部GC16；反馈/绘图/输出失败保留原清屏，缓存/PIN/深睡策略及波形不变。 / User2026-11-04 extends the Pico optimization to all four lock styles: one GC16 lock/light-wake restore, deferred network restart and local GC16 collage feedback; retain clearing on feedback/art/output failure and preserve cache/PIN/deep-sleep/waveform behavior. 用户2026-11-04报告透明书封透字并要求修复：仅透明书封入锁增加一次原GC16白目标后输出最终图，不改原表、供电与解锁逻辑，分配/显示失败沿用清屏兜底。 / User2026-11-04 authorizes one calibrated white GC16 target before transparent-cover art to address ghosting, retaining raw tables, power, unlock logic and allocation/display-failure recovery. 用户确认透明书封不再透字后要求其他类型一并修复：将一次GC16白目标+最终图扩展到Pico四种锁屏，异常清屏与解锁保护保持。 / After device confirmation, the user requests the same white-target plus final-image sequence for all four Pico lock styles, retaining failure recovery and unlock protection."
+      "sha256": "f859b31a51607870fbeb1f51fbb9620974112018cec32d84fadb497f8fbb2102",
+      "user_decision": "用户2026-11-04要求Pico四种锁屏样式一起优化且保留保护：正常锁屏/浅睡解锁单次GC16、页面恢复后重启网络，拼贴提示只局部GC16；反馈/绘图/输出失败保留原清屏，缓存/PIN/深睡策略及波形不变。 / User2026-11-04 extends the Pico optimization to all four lock styles: one GC16 lock/light-wake restore, deferred network restart and local GC16 collage feedback; retain clearing on feedback/art/output failure and preserve cache/PIN/deep-sleep/waveform behavior. 用户2026-11-04报告透明书封透字并要求修复：仅透明书封入锁增加一次原GC16白目标后输出最终图，不改原表、供电与解锁逻辑，分配/显示失败沿用清屏兜底。 / User2026-11-04 authorizes one calibrated white GC16 target before transparent-cover art to address ghosting, retaining raw tables, power, unlock logic and allocation/display-failure recovery. 用户确认透明书封不再透字后要求其他类型一并修复：将一次GC16白目标+最终图扩展到Pico四种锁屏，异常清屏与解锁保护保持。 / After device confirmation, the user requests the same white-target plus final-image sequence for all four Pico lock styles, retaining failure recovery and unlock protection.",
+      "pre_import_sha256": "7c6b16ce79b251024c4170f690e52fba23ff96b0b67a9710fc83b1bfe3c1a411",
+      "revision": "9dc4fad",
+      "change": "Initial dual-board firmware import (rc113)."
     },
     "main/sleep.h": {
       "sha256": "0c067e19583e5ee75fd726f0bf773482b280346b795f88fd80ec2f175b99f4c5",
@@ -243,10 +246,13 @@
       "reason": "User2026-11-09: align S31 displayed battery estimation/filter/wake reset to official v2.0.77; preserve charger control and Pico."
     },
     "boards/pico/src/main/display_reader_waveform.c": {
-      "sha256": "231de8d85f6b6d9d7575ec37f18021c1b9d058ecd584ddbb18cdbf5fb2f10d19",
+      "sha256": "e535449d9d50badfd32b2d0b2dfc5cfab46af45a333067a4df6f919188115895",
       "pull_request": 68,
       "source_commit": "cd9f1a598a97a985bcda57dc47d49e118c4b1083",
-      "reason": "User2026-11-02 explicitly approved merging PR68 as authored; retain its Pico ripple erase/redrive phases and64-phase engine capacity."
+      "reason": "User2026-11-02 explicitly approved merging PR68 as authored; retain its Pico ripple erase/redrive phases and64-phase engine capacity.",
+      "pre_import_sha256": "231de8d85f6b6d9d7575ec37f18021c1b9d058ecd584ddbb18cdbf5fb2f10d19",
+      "revision": "9dc4fad",
+      "change": "Initial dual-board firmware import (rc113)."
     },
     "boards/metalio47/src/main/display_reader_waveform.c": {
       "sha256": "e256413af08373f8cd394fd09ef352880dc60966b658d3ba05201cefbe6b08cf",
@@ -278,18 +284,24 @@
       "reason": "User2026-11-02: S31 wake/font and keep-light policy, bounded Wi-Fi reception and read-only SD profile diagnostics; preserve native pins, power sequence, waveforms and SD fallback."
     },
     "boards/pico/src/components/e0470_page_turn/e0470_page_turn.c": {
-      "sha256": "fcc91f574f59abcceab2f879f3d8992eb306c251a0933a974438e579ba39c114",
+      "sha256": "c1552226485aa2c93c7ded099e93635417948ccecbe58aef9ac1b063c05d5503",
       "pull_request": 68,
       "source_commit": "cd9f1a598a97a985bcda57dc47d49e118c4b1083",
-      "reason": "User2026-11-02 explicitly approved merging PR68 as authored; retain its Pico ripple erase/redrive phases and64-phase engine capacity."
+      "reason": "User2026-11-02 explicitly approved merging PR68 as authored; retain its Pico ripple erase/redrive phases and64-phase engine capacity.",
+      "pre_import_sha256": "fcc91f574f59abcceab2f879f3d8992eb306c251a0933a974438e579ba39c114",
+      "revision": "9dc4fad",
+      "change": "Initial dual-board firmware import (rc113)."
     },
     "CMakeLists.txt": {
       "sha256": "a9b7d22f5ab7bc3117f86b54335bd8b7559a1370517691c2c3a66b8762ea0b08",
       "user_decision": "用户2026-11-03：S31残影/翻页优化定稿并直接提交合并（整页刷新恢复厂家完整48相，普通翻页对齐Pico的十二相擦白+四相重推黑）。/ User2026-11-03 finalizes the S31 ghosting/turn work and merges it directly (page refreshes use vendor full 48 phases; ordinary turns match Pico's twelve erase plus four black re-drive phases)."
     },
     "boards/metalio47/src/main/display.c": {
-      "sha256": "f27d4f559cb3ede0115dfa84f11c8a907b64ca68831dbe740b781ebba637f050",
-      "user_decision": "用户2026-11-03：S31残影/翻页优化定稿并直接提交合并（整页刷新恢复厂家完整48相，普通翻页对齐Pico的十二相擦白+四相重推黑）。/ User2026-11-03 finalizes the S31 ghosting/turn work and merges it directly (page refreshes use vendor full 48 phases; ordinary turns match Pico's twelve erase plus four black re-drive phases)."
+      "sha256": "7b118e887cac2854dd449007997df22e8f4e0f33eb9ca35265cf38288e60ba5e",
+      "user_decision": "用户2026-11-03：S31残影/翻页优化定稿并直接提交合并（整页刷新恢复厂家完整48相，普通翻页对齐Pico的十二相擦白+四相重推黑）。/ User2026-11-03 finalizes the S31 ghosting/turn work and merges it directly (page refreshes use vendor full 48 phases; ordinary turns match Pico's twelve erase plus four black re-drive phases).",
+      "pre_import_sha256": "f27d4f559cb3ede0115dfa84f11c8a907b64ca68831dbe740b781ebba637f050",
+      "revision": "9dc4fad",
+      "change": "Initial dual-board firmware import (rc113)."
     },
     "components/read_pico_pmu/README.md": {
       "sha256": "17e5f056acaf1d4102fef058c367afe7d4c1b159ee39aba779be0e86af03116d",
@@ -314,8 +326,11 @@
       "user_decision": "用户2026-11-03：S31残影/翻页优化定稿并直接提交合并（整页刷新恢复厂家完整48相，普通翻页对齐Pico的十二相擦白+四相重推黑）。/ User2026-11-03 finalizes the S31 ghosting/turn work and merges it directly (page refreshes use vendor full 48 phases; ordinary turns match Pico's twelve erase plus four black re-drive phases)."
     },
     "components/epdiy/src/highlevel.c": {
-      "sha256": "92c50435e721b7fb1cefb4566ac193409babe21f7a7542283fb1596e84ae42a1",
-      "user_decision": "用户2026-11-04要求从最新main创建feature分支修复Pico进度线闪黑，版本不变。仅Pico精确屏蔽局刷裁剪外像素并同步后缓冲范围，S31执行代码与原波形保持。 / User2026-11-04 requests the Pico progress-track fix on a feature branch from latest main without version changes. Exact Pico scan masks and back-buffer bounds only; S31 executable code and waveforms remain unchanged."
+      "sha256": "f4c800a37cf1d1a3553d5445cb679df05d7cbef9df22b2bee4564a546ca64eef",
+      "user_decision": "用户2026-11-04要求从最新main创建feature分支修复Pico进度线闪黑，版本不变。仅Pico精确屏蔽局刷裁剪外像素并同步后缓冲范围，S31执行代码与原波形保持。 / User2026-11-04 requests the Pico progress-track fix on a feature branch from latest main without version changes. Exact Pico scan masks and back-buffer bounds only; S31 executable code and waveforms remain unchanged.",
+      "pre_import_sha256": "92c50435e721b7fb1cefb4566ac193409babe21f7a7542283fb1596e84ae42a1",
+      "revision": "9dc4fad",
+      "change": "Initial dual-board firmware import (rc113)."
     },
     "components/epdiy/LICENSE": {
       "sha256": "9d0c6c1bf7bf8f9587b6959c3bc7f9271f2abb9bf48be8e4e782baa06bb22648",
@@ -326,31 +341,103 @@
       "reason": "User2026-11-04 adopts S31 data-only zero-prefix DMA and CKV-high frame start from vendor2.0.74; retain clocks, pipeline, interrupts, power and Moku waveforms."
     },
     "main/display.h": {
-      "sha256": "d752e1db7932db3bab8abb08c7e2753efe7d8f2f189919a5a5925f9e3412279c",
-      "reason": "User2026-11-05 explicitly requests Pico reader idle rail retention; expose only the Pico lifecycle setter, preserving S31, waveform bytes, voltages and existing power-off sequencing."
+      "sha256": "26faf13a1efb3c13afe5f7548c2befc52f96c9575e302ad7f2dd9b3046214398",
+      "reason": "User2026-11-05 explicitly requests Pico reader idle rail retention; expose only the Pico lifecycle setter, preserving S31, waveform bytes, voltages and existing power-off sequencing.",
+      "pre_import_sha256": "d752e1db7932db3bab8abb08c7e2753efe7d8f2f189919a5a5925f9e3412279c",
+      "revision": "9dc4fad",
+      "change": "Initial dual-board firmware import (rc113)."
     },
     "boards/pico/src/main/display.c": {
-      "sha256": "0432fb775f549c1091da119bfc07941fc409c46612516fa5d5dcc36fd7c3ab39",
+      "sha256": "fb1f4ccae407dfc92c969c60ae79d9c5d0d934e6a7b9f6b5c69b7eb37d753934",
       "reason": "User2026-11-05 enables Pico reader idle HV retention with neutral pixel/VCOM release, exit/lock revocation and retained fault timeout; preserve original waveforms, voltages, timing and S31.",
-      "pico_settings_motion_authorization": "User2026-11-07 reports excessive dark ghosts during Pico settings motion; add only a scoped12-phase FOLLOW-derived profile (retain black7,white12/equal-white2) and recognize its FAST identity. Full-pixel list motion only; preserve existing Moku profiles, scan timing, reader/idle, power and S31. Local-only delivery."
+      "pico_settings_motion_authorization": "User2026-11-07 reports excessive dark ghosts during Pico settings motion; add only a scoped12-phase FOLLOW-derived profile (retain black7,white12/equal-white2) and recognize its FAST identity. Full-pixel list motion only; preserve existing Moku profiles, scan timing, reader/idle, power and S31. Local-only delivery.",
+      "pre_import_sha256": "0432fb775f549c1091da119bfc07941fc409c46612516fa5d5dcc36fd7c3ab39",
+      "revision": "9dc4fad",
+      "change": "Initial dual-board firmware import (rc113)."
     },
     "components/e0470_epaper_waveform/CMakeLists.txt": {
       "sha256": "595e9561dd93e7be298d3cd8372ae0e08024512bafd636513cc842fb105e5d1a",
       "settings_short_motion_authorization": "User2026-11-07 requests an opt-in S31 settings-only14-phase motion accessor, keeping global DU14 off and existing reader/idle/raw profiles unchanged; local delivery only."
     },
     "boards/pico/src/main/display_main_waveform.c": {
-      "sha256": "9556d91253fbbd3254eaf51c8669f4c25ea9e08069c101fc6985daa65536a458",
+      "sha256": "0a445f1923f233ab3261a6a19313610af5372460aa2a6793f5a8c9d2e17ee306",
       "pico_settings_motion_authorization": "User2026-11-07 reports excessive dark ghosts during Pico settings motion; add only a scoped12-phase FOLLOW-derived profile (retain black7,white12/equal-white2) and recognize its FAST identity. Full-pixel list motion only; preserve existing Moku profiles, scan timing, reader/idle, power and S31. Local-only delivery.",
-      "pico_settings_steady_motion_authorization": "User2026-11-07 reports white flashing during held Pico settings drags in8853. Remove only scoped equal-white maintenance and use changed-only DU12; retain changed-white12/black7, existing FAST timing and800ms idle53 recovery. Existing Moku tables,reader,power and S31 unchanged; local delivery only."
+      "pico_settings_steady_motion_authorization": "User2026-11-07 reports white flashing during held Pico settings drags in8853. Remove only scoped equal-white maintenance and use changed-only DU12; retain changed-white12/black7, existing FAST timing and800ms idle53 recovery. Existing Moku tables,reader,power and S31 unchanged; local delivery only.",
+      "pre_import_sha256": "9556d91253fbbd3254eaf51c8669f4c25ea9e08069c101fc6985daa65536a458",
+      "revision": "9dc4fad",
+      "change": "Initial dual-board firmware import (rc113)."
     },
     "main/display_main_waveform.h": {
-      "sha256": "559702bbde33d5e93734c0e01a7cb5f5c4d6822dd4872c2017aa0da0a2afa197",
+      "sha256": "db427799d6b8e00600dd76a0c732817673c128a2140638f2348cc1acf122cee2",
       "pico_settings_motion_authorization": "User2026-11-07 reports excessive dark ghosts during Pico settings motion; add only a scoped12-phase FOLLOW-derived profile (retain black7,white12/equal-white2) and recognize its FAST identity. Full-pixel list motion only; preserve existing Moku profiles, scan timing, reader/idle, power and S31. Local-only delivery.",
-      "pico_settings_steady_motion_authorization": "User2026-11-07 reports white flashing during held Pico settings drags in8853. Remove only scoped equal-white maintenance and use changed-only DU12; retain changed-white12/black7, existing FAST timing and800ms idle53 recovery. Existing Moku tables,reader,power and S31 unchanged; local delivery only."
+      "pico_settings_steady_motion_authorization": "User2026-11-07 reports white flashing during held Pico settings drags in8853. Remove only scoped equal-white maintenance and use changed-only DU12; retain changed-white12/black7, existing FAST timing and800ms idle53 recovery. Existing Moku tables,reader,power and S31 unchanged; local delivery only.",
+      "pre_import_sha256": "559702bbde33d5e93734c0e01a7cb5f5c4d6822dd4872c2017aa0da0a2afa197",
+      "revision": "9dc4fad",
+      "change": "Initial dual-board firmware import (rc113)."
     },
     "components/read_pico_pmu/CMakeLists.txt": {
       "sha256": "3e5542a8d6408cce9dfe6d268ad5f038c190b69a8b9e2147152c3f6bcb4aa937",
       "reason": "User2026-11-09: align S31 displayed battery estimation/filter/wake reset to official v2.0.77; preserve charger control and Pico."
+    },
+    "boards/metalio47/src/components/epdiy/src/output_lcd/render_lcd.c": {
+      "sha256": "3d0a237e75cc946e4370f9debec915c2886d468ee443fc9f97ddbb30b6ae867a",
+      "revision": "9dc4fad",
+      "change": "Initial dual-board firmware import (rc113)."
+    },
+    "boards/metalio47/src/components/epdiy/src/render.c": {
+      "sha256": "fd722b9ef72889ffb94cb09b4ccc7cd084a4c4259fe1364414041fcec5391937",
+      "revision": "2e63a73",
+      "change": "S31 diff timeout atomically reclaims only pending frames and waits for active worker cancellation."
+    },
+    "boards/metalio47/src/main/display_main_waveform.c": {
+      "sha256": "583003fca3f3255540f66efd939938f11fc615b0e9db8aac9b6a2e10ce847e0d",
+      "revision": "9dc4fad",
+      "change": "Initial dual-board firmware import (rc113)."
+    },
+    "boards/pico/src/components/read_pico/read_pico_board.c": {
+      "sha256": "79f262c6a1b6f07c30ca37cc5b063830636fc492cfd328972a98a18da239f5cf",
+      "revision": "9dc4fad",
+      "change": "Initial dual-board firmware import (rc113)."
+    },
+    "components/ble_page_turner/include/ble_page_turner.h": {
+      "sha256": "6dcc750f25294063c37ecf0f425981c2b2d623509ac8d209c121d09a1b101e19",
+      "revision": "9dc4fad",
+      "change": "Initial dual-board firmware import (rc113)."
+    },
+    "components/ble_page_turner/src/ble_page_turner.c": {
+      "sha256": "f455f0c9fd6218efbecb3e32e3d0b85de88fd2927409a86d6984133c0caea941",
+      "revision": "9dc4fad",
+      "change": "Initial dual-board firmware import (rc113)."
+    },
+    "components/read_pico/include/read_pico_board.h": {
+      "sha256": "5c99caf9935eac1c05ab88dfdc2ef090277ce63bbaa6826f44d39e5f7f19ac40",
+      "revision": "9dc4fad",
+      "change": "Initial dual-board firmware import (rc113)."
+    },
+    "components/read_pico_pmu/docs/llms-full_en.md": {
+      "sha256": "6e33d8a3f1d435822831840fcf2a9b58eff94e8d42375e7f624e15d9cebf610d",
+      "revision": "9dc4fad",
+      "change": "Imported PMU text uses repository LF line endings."
+    },
+    "components/read_pico_pmu/docs/llms-full_zh_cn.md": {
+      "sha256": "25fbefd816b571b7f225e1f020680767cf7be26029c45d8096876ce11175b460",
+      "revision": "9dc4fad",
+      "change": "Imported PMU text uses repository LF line endings."
+    },
+    "components/read_pico_pmu/docs/pmu_protocol_en.h": {
+      "sha256": "82dc4214d8c27f8c0563b60dc1a60d42d30ae49036b760f2d8221b49b36670a8",
+      "revision": "9dc4fad",
+      "change": "Imported PMU text uses repository LF line endings."
+    },
+    "components/read_pico_pmu/docs/pmu_registers_en.json": {
+      "sha256": "93017c4b6f22f6d8fbf4aace904269819ec501c30691070100201d5238d9fc68",
+      "revision": "9dc4fad",
+      "change": "Imported PMU text uses repository LF line endings."
+    },
+    "components/read_pico_pmu/docs/pmu_registers_zh_cn.json": {
+      "sha256": "179fb6a010e81192eb1ee35918ac53f1dc3c63cf8fd0e3b7f23856d3491c7ae5",
+      "revision": "9dc4fad",
+      "change": "Imported PMU text uses repository LF line endings."
     }
   }
 }
