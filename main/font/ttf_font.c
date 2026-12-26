@@ -200,6 +200,15 @@ typedef struct {
 // Per-face state. The f_ prefix is deliberate: the same-name macros below map the old
 // globals onto the current slot, so a same-named field would be macro-expanded both in
 // `s->name` accesses and inside this struct body.
+// 每槽直映字宽缓存，避免排版期每字二分查找 cmap 与触碰 PSRAM LRU。
+// Per-slot direct-mapped advance cache to avoid per-glyph cmap binary search and LRU writes during layout.
+#define TTF_ADV_CACHE_SLOTS 512u
+typedef struct {
+    uint32_t cp;
+    uint16_t px;
+    int16_t advance;
+} ttf_adv_entry_t;
+
 typedef struct {
     int f_fd;
 #if KIIKO_BOARD_METALIO47
@@ -266,6 +275,9 @@ typedef struct {
     glyph_entry_t* f_lru_head;
     glyph_entry_t* f_lru_tail;
     size_t f_cache_bytes;
+    ttf_adv_entry_t f_adv_cache[TTF_ADV_CACHE_SLOTS];
+    int f_scale_px;
+    float f_scale_val;
 #if KIIKO_BOARD_METALIO47
     bool f_preview;        ///< 临时名称预览不映射整份 glyf/gvar / transient names never map full outline tables
 #else
@@ -2060,6 +2072,7 @@ static int reader_missing_advance(uint32_t cp,int px) {
     return -1;
 }
 static uint8_t s_cover[256];
+static uint8_t s_ink_0_15[256];
 static void ttf_cover_lut_init(void);
 static glyph_entry_t* rasterize_glyph(uint32_t codepoint, int pixel_height) {
     int gid = stbtt_FindGlyphIndex(&font_info, (int)codepoint);
@@ -2285,25 +2298,46 @@ static void warm_text_io(int pixel_height, const char* text, const char* end) {
     io_flush_touches();
 }
 
+static inline float slot_scale_for_px(int pixel_height) {
+    if (s_cur->f_scale_px != pixel_height) {
+        s_cur->f_scale_val = stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height);
+        s_cur->f_scale_px = pixel_height;
+    }
+    return s_cur->f_scale_val;
+}
+
+static int codepoint_advance_px(uint32_t cp, int pixel_height) {
+    unsigned idx = (unsigned)(((cp * UINT32_C(2654435761)) ^ (uint32_t)pixel_height) & (TTF_ADV_CACHE_SLOTS - 1u));
+    ttf_adv_entry_t *e = &s_cur->f_adv_cache[idx];
+    if (e->px == (uint16_t)pixel_height && e->cp == cp) return e->advance;
+    int gid = stbtt_FindGlyphIndex(&font_info, (int)cp);
+    int adv;
+    if (!gid) {
+        int missing = reader_missing_advance(cp, pixel_height);
+        if (missing >= 0) adv = missing;
+        else {
+            int advance = 0, lsb = 0;
+            stbtt_GetGlyphHMetrics(&font_info, gid, &advance, &lsb);
+            adv = (int)lroundf(advance * slot_scale_for_px(pixel_height));
+        }
+    } else {
+        int advance = 0, lsb = 0;
+        stbtt_GetGlyphHMetrics(&font_info, gid, &advance, &lsb);
+        adv = (int)lroundf(advance * slot_scale_for_px(pixel_height));
+    }
+    e->cp = cp;
+    e->px = (uint16_t)pixel_height;
+    e->advance = (int16_t)adv;
+    return adv;
+}
+
 static int measure_width(int pixel_height, const char* text) {
     int width = 0;
-    float scale = stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height);
     const char* cursor = text;
     while (*cursor != '\0') {
         run_apply((size_t)(cursor - text));
         uint32_t cp = decode_utf8(&cursor);
-        const glyph_entry_t* glyph = cache_lookup(cp, pixel_height);
-        if (glyph != NULL) {
-            width += glyph->advance_x;
-        } else {
-            // 排版只需字宽；实际绘制时才读取轮廓并生成位图。/ Layout needs advances only; drawing loads outlines and rasterizes.
-            int advance = 0, lsb = 0;
-            int gid = stbtt_FindGlyphIndex(&font_info, (int)cp);
-            int missing=gid?-1:reader_missing_advance(cp,pixel_height);
-            if (missing>=0) width+=missing;
-            else { stbtt_GetGlyphHMetrics(&font_info, gid, &advance, &lsb);
-                   width += (int)lroundf(advance * scale); }
-        }
+        width += codepoint_advance_px(cp, pixel_height);
     }
     return width;
 }
@@ -2363,9 +2397,7 @@ int ttf_ascender(int size) {
 int ttf_ascender_px(int pixel_height) {
     if (!font_ready) return 0;
     pixel_height = clamp_px(pixel_height);
-    return (int)lroundf(
-        raw_ascent_units * stbtt_ScaleForPixelHeight(&font_info, (float)pixel_height)
-    );
+    return (int)lroundf(raw_ascent_units * slot_scale_for_px(pixel_height));
 }
 
 int ttf_em_height_px(int em_size) {
@@ -2446,6 +2478,8 @@ static void unload_here(void) {
     file_loca_len = 0;
     loca_long = false;
     raw_ascent_units = 0;
+    memset(s_cur->f_adv_cache, 0, sizeof(s_cur->f_adv_cache));
+    s_cur->f_scale_px = 0;
     memset(&font_info, 0, sizeof(font_info));
     memset(size_metrics, 0, sizeof(size_metrics));
 }
@@ -2994,6 +3028,7 @@ static void ttf_cover_lut_init(void) {
         if (v < 0) v = 0;
         if (v > 255) v = 255;
         s_cover[i] = (uint8_t)v;
+        s_ink_0_15[i] = (uint8_t)(15 - (s_cover[i] * 15) / 255);
     }
     ready = true;
 }
@@ -3001,6 +3036,55 @@ static void ttf_cover_lut_init(void) {
 static uint8_t mix_ink(uint8_t alpha, uint8_t fg, uint8_t bg) {
     if (!s_antialias) return alpha >= 128 ? fg : bg;
     return (uint8_t)(bg + s_cover[alpha] * ((int)fg - (int)bg) / 255);
+}
+
+#ifdef ESP_PLATFORM
+__attribute__((optimize("O3")))
+#endif
+static void blit_glyph(uint8_t* framebuffer, int dst_x, int dst_y,
+                       const glyph_entry_t* glyph, uint8_t fg, uint8_t bg) {
+    if (!glyph || !glyph->bitmap || glyph->width <= 0 || glyph->height <= 0) return;
+    const bool fast_bw = (fg == 0 && bg == 15);
+#ifdef ESP_PLATFORM
+    if (epd_get_rotation() == EPD_ROT_INVERTED_PORTRAIT) {
+        const int pw = epd_width();
+        const int ph = epd_height();
+        int gx0 = dst_x < 0 ? -dst_x : 0;
+        int gx1 = dst_x + glyph->width > ph ? ph - dst_x : glyph->width;
+        int gy0 = dst_y < 0 ? -dst_y : 0;
+        int gy1 = dst_y + glyph->height > pw ? pw - dst_y : glyph->height;
+        if (gx0 >= gx1 || gy0 >= gy1) return;
+        const int stride = pw / 2;
+        for (int gy = gy0; gy < gy1; ++gy) {
+            const int px = dst_y + gy;
+            const uint8_t mask = (px & 1) ? 0x0f : 0xf0;
+            const int shift = (px & 1) ? 4 : 0;
+            const uint8_t* row_src = glyph->bitmap + gy * glyph->width;
+            uint8_t* out = framebuffer + (ph - 1 - (dst_x + gx0)) * stride + (px >> 1);
+            for (int gx = gx0; gx < gx1; ++gx) {
+                uint8_t alpha = row_src[gx];
+                if (alpha) {
+                    uint8_t ink = fast_bw ? (s_antialias ? s_ink_0_15[alpha] : (alpha >= 128 ? 0 : 15))
+                                          : mix_ink(alpha, fg, bg);
+                    *out = (uint8_t)((*out & mask) | (ink << shift));
+                }
+                out -= stride;
+            }
+        }
+        return;
+    }
+#endif
+    for (int gy = 0; gy < glyph->height; ++gy) {
+        int yy = dst_y + gy;
+        const uint8_t* row_src = glyph->bitmap + gy * glyph->width;
+        for (int gx = 0; gx < glyph->width; ++gx) {
+            uint8_t alpha = row_src[gx];
+            if (!alpha) continue;
+            uint8_t ink = fast_bw ? (s_antialias ? s_ink_0_15[alpha] : (alpha >= 128 ? 0 : 15))
+                                  : mix_ink(alpha, fg, bg);
+            epd_draw_pixel(dst_x + gx, yy, (uint8_t)(ink << 4), framebuffer);
+        }
+    }
 }
 
 void ttf_draw_text(
@@ -3033,18 +3117,7 @@ void ttf_draw_text_px(
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
         if (glyph == NULL) continue;
 
-        if (glyph->bitmap != NULL) {
-            for (int gy = 0; gy < glyph->height; gy++) {
-                int yy = y - glyph->top + gy;
-                for (int gx = 0; gx < glyph->width; gx++) {
-                    uint8_t alpha = glyph->bitmap[gy * glyph->width + gx];
-                    if (alpha == 0) continue;
-                    epd_draw_pixel(
-                        cursor_x + glyph->left + gx, yy, mix_ink(alpha, fg, bg) << 4, framebuffer
-                    );
-                }
-            }
-        }
+        blit_glyph(framebuffer, cursor_x + glyph->left, y - glyph->top, glyph, fg, bg);
         cursor_x += glyph->advance_x;
     }
 }
@@ -3095,17 +3168,7 @@ void ttf_draw_text_px_spaced(
         uint32_t cp = decode_utf8(&cursor);
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
         if (glyph == NULL) continue;
-        if (glyph->bitmap != NULL) {
-            for (int gy = 0; gy < glyph->height; gy++) {
-                int yy = y - glyph->top + gy;
-                for (int gx = 0; gx < glyph->width; gx++) {
-                    uint8_t alpha = glyph->bitmap[gy * glyph->width + gx];
-                    if (alpha == 0) continue;
-                    epd_draw_pixel(cursor_x + glyph->left + gx, yy,
-                                   mix_ink(alpha, fg, bg) << 4, framebuffer);
-                }
-            }
-        }
+        blit_glyph(framebuffer, cursor_x + glyph->left, y - glyph->top, glyph, fg, bg);
         cursor_x += glyph->advance_x;
         if (*cursor) cursor_x += tracking_px;
     }
@@ -3399,26 +3462,26 @@ void ttf_draw_text_px_fitted(
     ttf_cover_lut_init();
     pixel_height = clamp_px(pixel_height);
     warm_runs(pixel_height, text);
-    int glyph_count = 0, cjk_gaps = 0, space_stretch = 0, space_shrink = 0;
+    int glyph_count = 0, cjk_gaps = 0, space_stretch = 0, space_shrink = 0, natural = 0;
     bool cjk_text = false;
     const char* cursor = text;
     uint32_t previous = 0;
     while (*cursor) {
         run_apply((size_t)(cursor - text));
         uint32_t cp = decode_utf8(&cursor);
+        int adv = codepoint_advance_px(cp, pixel_height);
+        natural += adv;
         if (cp >= 0x2e80 && cp <= 0xffef) cjk_text = true;
         if (glyph_count && (cjk_spacing_point(previous) || cjk_spacing_point(cp))) ++cjk_gaps;
         if (cp == ' ' || cp == '\t') {
-            const glyph_entry_t *space = get_glyph(cp, pixel_height);
-            int advance = space ? space->advance_x : 0;
-            space_stretch += text_space_stretch(advance);
-            space_shrink += text_space_shrink(advance);
+            space_stretch += text_space_stretch(adv);
+            space_shrink += text_space_shrink(adv);
         }
         previous = cp;
         ++glyph_count;
     }
     int gaps = glyph_count - 1;
-    int natural = measure_width(pixel_height, text) + tracking_px * gaps;
+    natural += tracking_px * gaps;
     int delta = target_width - natural;
     bool compress = delta < 0;
     // 西文只调整空格；按真实空格宽度分配伸缩，字母和用户字距保持不变。
@@ -3441,17 +3504,10 @@ void ttf_draw_text_px_fitted(
         run_apply((size_t)(cursor - text));
         uint32_t cp = decode_utf8(&cursor);
         const glyph_entry_t* glyph = get_glyph(cp, pixel_height);
-        if (glyph && glyph->bitmap) {
-            for (int gy = 0; gy < glyph->height; ++gy) {
-                int yy = y - glyph->top + gy;
-                for (int gx = 0; gx < glyph->width; ++gx) {
-                    uint8_t alpha = glyph->bitmap[gy * glyph->width + gx];
-                    if (alpha) epd_draw_pixel(cursor_x + glyph->left + gx, yy,
-                                              mix_ink(alpha, fg, bg) << 4, framebuffer);
-                }
-            }
+        if (glyph) {
+            blit_glyph(framebuffer, cursor_x + glyph->left, y - glyph->top, glyph, fg, bg);
+            cursor_x += glyph->advance_x;
         }
-        if (glyph) cursor_x += glyph->advance_x;
         if (*cursor) {
             const char* peek = cursor;
             uint32_t next = decode_utf8(&peek);

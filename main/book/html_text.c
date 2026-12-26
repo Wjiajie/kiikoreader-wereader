@@ -731,8 +731,7 @@ static esp_err_t parse_html(const char* html, size_t len,
                                          const html_font_map_t* fonts,
                                          const char* anchor, size_t source_offset,
                                          const html_ext_note_t* ext, size_t ext_count,
-                                         size_t* text_offset, html_text_t* out,
-                                         bool to_cloud, unsigned position, unsigned *mapped) {
+                                         size_t* text_offset, html_text_t* out) {
     if (!out) return ESP_ERR_INVALID_ARG;
     *out = (html_text_t){0};
     if (text_offset) *text_offset = 0;
@@ -753,25 +752,9 @@ static esp_err_t parse_html(const char* html, size_t len,
     }
     char skip[16] = "";
     bool resume_head = false;
-    size_t marker_end = 0;
-    unsigned marker = 0, source_units = 0;
-    bool marked = false;
-    if (mapped) *mapped = UINT32_MAX;
     size_t pos = len >= 3 && memcmp(html, "\xef\xbb\xbf", 3) == 0 ? 3 : 0;
     while (pos < len) {
         if ((!skip[0] || name_equal(skip, "head")) && len - pos >= 4 && memcmp(html + pos, "<!--", 4) == 0) {
-            if (mapped && !skip[0] && len-pos >= 14 && !memcmp(html+pos,"<!--wr-co:",10)) {
-                size_t next = pos+10;
-                unsigned value = 0;
-                while (next < len && next-pos < 19 && html[next]>='0' && html[next]<='9')
-                    value = value*10 + (unsigned)(html[next++]-'0');
-                if (next > pos+10 && len-next >= 3 && !memcmp(html+next,"-->",3)) {
-                    marker = value;
-                    marker_end = next+3;
-                    source_units = 0;
-                    marked = true;
-                }
-            }
             pos += 4;
             while (len - pos >= 3 && memcmp(html + pos, "-->", 3)) pos++;
             pos = len - pos >= 3 ? pos + 3 : len;
@@ -961,12 +944,6 @@ static esp_err_t parse_html(const char* html, size_t len,
         size_t n = html[pos] == '&' ? entity(html + pos, len - pos, &cp) : 0;
         if (!n) n = utf8(html + pos, len - pos, &cp);
         if (!n) { err = ESP_ERR_INVALID_RESPONSE; goto fail; }
-        if (mapped && marked && pos >= marker_end) {
-            unsigned native = marker+source_units;
-            unsigned local = w.text.len + (!w.active && w.text.count ? 1 : 0);
-            if (to_cloud ? local <= position : native <= position) *mapped = to_cloud ? native : local;
-            source_units += html[pos] == '&' && n > 1 ? n : cp >= 0x10000 ? 2 : 1;
-        }
         err = emit(&w, cp);
         if (err != ESP_OK) goto fail;
         pos += n;
@@ -1039,17 +1016,8 @@ esp_err_t html_to_blocks_with_css_notes(const char* html, size_t len,
                                          const char* anchor, size_t source_offset,
                                          const html_ext_note_t* ext, size_t ext_count,
                                          size_t* text_offset, html_text_t* out) {
-    return parse_html(html,len,css,css_len,fonts,anchor,source_offset,ext,ext_count,text_offset,out,false,0,NULL);
+    return parse_html(html,len,css,css_len,fonts,anchor,source_offset,ext,ext_count,text_offset,out);
 }
-
-#if KIIKO_BOARD_METALIO47
-bool html_weread_position(const char *html, size_t len, bool to_cloud, unsigned position, unsigned *mapped) {
-    html_text_t text = {0};
-    bool ok = parse_html(html,len,NULL,0,NULL,NULL,SIZE_MAX,NULL,0,NULL,&text,to_cloud,position,mapped) == ESP_OK;
-    html_text_free(&text);
-    return ok && *mapped != UINT32_MAX;
-}
-#endif
 
 esp_err_t html_to_blocks_with_css_target(const char* html, size_t len,
                                           const char* css, size_t css_len,

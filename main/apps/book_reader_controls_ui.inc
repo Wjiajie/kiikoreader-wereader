@@ -152,7 +152,7 @@ static void rc_draw_touch(uint8_t*fb){
     rc_arrow(fb,342,516,342,304,UI_GRAY_BLACK);epd_fill_circle(342,556,9,UI_GRAY_BLACK,fb);rc_arrow(fb,342,596,342,716,UI_GRAY_BLACK);
     rc_badge(fb,(EpdRect){64,520,190,72},"右滑 · 上一页",true,false);rc_badge(fb,(EpdRect){430,520,190,72},"左滑 · 下一页",true,false);
     rc_arrow(fb,276,556,320,556,UI_GRAY_BLACK);rc_arrow(fb,408,556,364,556,UI_GRAY_BLACK);
-    char label[96];snprintf(label,sizeof(label),"长按 · %s",rc_action_name(c->actions[RC_HOLD]));rc_badge(fb,rc_touch_rect(RC_HOLD),label,false,false);
+    char label[96];rc_badge(fb,rc_touch_rect(RC_HOLD),"长按 · 正文划线",true,false);
     for(unsigned side=0;side<2;++side){int x=side?636:48;uint8_t gray=c->sides[side]?UI_GRAY_BLACK:0xa0;
         rc_arrow(fb,x,840,x,370,gray);rc_arrow(fb,x,930,x,1012,gray);
         rc_badge(fb,rc_touch_rect(RC_SLOT_COUNT+side),rc_side_name(c->sides[side]),false,!c->sides[side]);
@@ -165,14 +165,14 @@ static void rc_draw_touch(uint8_t*fb){
         ui_fill_round_rect(fb,(EpdRect){x-37,1174,74,30},9,UI_GRAY_BLACK);ui_draw_icon(fb,x,1189,25,UI_ICON_CHEVRON_UP,UI_GRAY_WHITE);}
     rc_draw_menu(fb);ui_text_set_system_scale(false);
 }
-static const int rc_more_slots[]={RC_BOTTOM_LEFT,RC_BOTTOM_CENTER,RC_BOTTOM_RIGHT,RC_HOLD,RC_TAP_CENTER,RC_DOUBLE_CENTER,-1,-1,-1,RC_TAP_PREVIOUS,RC_TAP_NEXT};
+static const int rc_more_slots[]={RC_BOTTOM_LEFT,RC_BOTTOM_CENTER,RC_BOTTOM_RIGHT,-1,RC_TAP_CENTER,RC_DOUBLE_CENTER,-1,-1,-1,RC_TAP_PREVIOUS,RC_TAP_NEXT};
 static EpdRect rc_more_rect(unsigned i){return(EpdRect){36+(int)(i%2)*314,84+(int)(i/2)*174,298,154};}
 static void rc_draw_touch_more(uint8_t*fb){
     const reader_controls_config_t*c=app_settings_reader_controls();ui_text_set_system_scale(true);ui_clear_page(fb);ui_draw_icon(fb,640,44,32,UI_ICON_X,0x38);
     const char*const names[]={"底部左侧上滑","底部中间上滑","底部右侧上滑","正文长按","中间单击","中间双击","上下滑动","向左滑动","向右滑动","左侧单击","右侧单击"};
     for(unsigned i=0;i<11;++i){EpdRect r=rc_more_rect(i);rc_card(fb,r);int slot=rc_more_slots[i];
         rc_text(fb,(EpdRect){r.x+20,r.y+12,254,42},21,names[i],false,false);
-        const char*action=slot>=0?rc_action_name(c->actions[slot]):i==6?"上下翻页":i==7?"下一页":"上一页";
+        const char*action=slot>=0?rc_action_name(c->actions[slot]):i==3?"正文划线":i==6?"上下翻页":i==7?"下一页":"上一页";
         rc_text(fb,(EpdRect){r.x+20,r.y+88,224,42},25,action,false,false);ui_draw_icon(fb,r.x+272,r.y+109,24,slot<0?UI_ICON_LOCK:UI_ICON_CHEVRON_RIGHT,0x38);}
     rc_done(fb,"返回触摸操作");rc_draw_menu(fb);ui_text_set_system_scale(false);
 }

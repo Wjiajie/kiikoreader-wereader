@@ -88,7 +88,6 @@ static bool s_qr_url, s_qr_ready;
 static char s_usb_message[96];
 static bool s_usb_requested, s_wifi_setup_requested, s_wifi_settings_only;
 #if KIIKO_BOARD_METALIO47
-#include "weread.h"
 static bool s_wifi_return_on_connect;
 #endif
 static bool s_wifi_upload_requested, s_hotspot_requested, s_direct_entry, s_usb_entry;
@@ -958,11 +957,6 @@ static void on_enter(app_ctx_t* ctx) {
             s_session_started = true;
             s_view = TRANSFER_NETWORKS;
             snprintf(s_network_message, sizeof(s_network_message), "正在连接 Wi-Fi…");
-        } else if (s_wifi_return_on_connect && wr_network_state() != WR_NET_FAILED &&
-                   read_pico_transfer_get_saved_wifi(s_saved_ssid, &s_saved_configured) == ESP_OK &&
-                   s_saved_configured && (s_status.state == READ_PICO_TRANSFER_STOPPED ||
-                   (s_status.state == READ_PICO_TRANSFER_ERROR && read_pico_transfer_try_stop_if_idle()))) {
-            queue_network_start(READ_PICO_TRANSFER_MODE_STA);
 #endif
         } else {
             (void)enter_networks();

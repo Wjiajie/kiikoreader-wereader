@@ -1727,13 +1727,14 @@ static esp_err_t titles_handler(httpd_req_t *req) {
 
 static esp_err_t upload_handler(httpd_req_t *req) {
     if (!management_request(req)) return wifi_response(req, "403 Forbidden", "{\"error\":\"请从设备显示的地址打开管理页面\"}");
-    char query[512], encoded[361], name[121], path[288], part[296], replace[8];
+    char query[1024], encoded[766], name[241], path[448], part[464], replace[8];
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
-        httpd_query_key_value(query, "name", encoded, sizeof(encoded)) != ESP_OK || !decode_name(encoded, name))
+        httpd_query_key_value(query, "name", encoded, sizeof(encoded)) != ESP_OK ||
+        !decode_name_limit(encoded, name, sizeof(name), false))
         return respond_error(req, 400);
     int resolved = resolve_mutation_path(s_root, name, path, sizeof(path));
     if (resolved) return respond_error(req, resolved);
-    snprintf(part, sizeof(part), "%s.part", path);
+    if (snprintf(part, sizeof(part), "%s.part", path) >= (int)sizeof(part)) return respond_error(req, 400);
     bool overwrite = httpd_query_key_value(query, "overwrite", replace, sizeof(replace)) == ESP_OK && !strcmp(replace, "1");
     portENTER_CRITICAL(&s_lock);
     if (!admission_begin(s_stopping, &s_upload_active)) {
@@ -1741,7 +1742,7 @@ static esp_err_t upload_handler(httpd_req_t *req) {
         return wifi_response(req, "503 Service Unavailable", "{\"error\":\"网络正在切换，请连接后重试\"}");
     }
     s_status.state = READ_PICO_TRANSFER_UPLOADING; s_status.last_error = ESP_OK;
-    memcpy(s_status.cur_name, name, strlen(name) + 1);
+    snprintf(s_status.cur_name, sizeof(s_status.cur_name), "%s", name);
     s_status.cur_bytes = 0; s_status.cur_total = req->content_len;
     portEXIT_CRITICAL(&s_lock);
     int64_t started = esp_timer_get_time();
@@ -2389,9 +2390,9 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
     // File metadata and wallpaper settings access NVS; the HTTP stack must remain readable while caches are disabled.
     // 在无线电启动前预留网页任务，避免 WiFi 内存碎片导致任务创建失败。
     // Reserve the HTTP task before starting the radio to avoid WiFi heap fragmentation.
-    http.stack_size = 12288; http.max_uri_handlers = 18; http.max_open_sockets = 3;
-    http.recv_wait_timeout = 15;
-    http.send_wait_timeout = 15;
+    http.stack_size = 12288; http.max_uri_handlers = 18; http.max_open_sockets = 5;
+    http.recv_wait_timeout = 30;
+    http.send_wait_timeout = 30;
     http.task_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     http.lru_purge_enable = true;
     http.open_fn = transfer_socket_open;
@@ -3446,13 +3447,14 @@ static esp_err_t titles_handler(httpd_req_t *req) {
 
 static esp_err_t upload_handler(httpd_req_t *req) {
     if (!management_request(req)) return wifi_response(req, "403 Forbidden", "{\"error\":\"请从设备显示的地址打开管理页面\"}");
-    char query[512], encoded[361], name[121], path[288], part[296], replace[8];
+    char query[1024], encoded[766], name[241], path[448], part[464], replace[8];
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
-        httpd_query_key_value(query, "name", encoded, sizeof(encoded)) != ESP_OK || !decode_name(encoded, name))
+        httpd_query_key_value(query, "name", encoded, sizeof(encoded)) != ESP_OK ||
+        !decode_name_limit(encoded, name, sizeof(name), false))
         return respond_error(req, 400);
     int resolved = resolve_mutation_path(s_root, name, path, sizeof(path));
     if (resolved) return respond_error(req, resolved);
-    snprintf(part, sizeof(part), "%s.part", path);
+    if (snprintf(part, sizeof(part), "%s.part", path) >= (int)sizeof(part)) return respond_error(req, 400);
     bool overwrite = httpd_query_key_value(query, "overwrite", replace, sizeof(replace)) == ESP_OK && !strcmp(replace, "1");
     portENTER_CRITICAL(&s_lock);
     if (!admission_begin(s_stopping, &s_upload_active)) {
@@ -3460,7 +3462,7 @@ static esp_err_t upload_handler(httpd_req_t *req) {
         return wifi_response(req, "503 Service Unavailable", "{\"error\":\"网络正在切换，请连接后重试\"}");
     }
     s_status.state = READ_PICO_TRANSFER_UPLOADING; s_status.last_error = ESP_OK;
-    memcpy(s_status.cur_name, name, strlen(name) + 1);
+    snprintf(s_status.cur_name, sizeof(s_status.cur_name), "%s", name);
     s_status.cur_bytes = 0; s_status.cur_total = req->content_len;
     portEXIT_CRITICAL(&s_lock);
     int64_t started = esp_timer_get_time();
@@ -4032,9 +4034,9 @@ esp_err_t read_pico_transfer_start(const read_pico_transfer_cfg_t *cfg) {
     // File metadata and wallpaper settings access NVS; the HTTP stack must remain readable while caches are disabled.
     // 在无线电启动前预留网页任务，避免 WiFi 内存碎片导致任务创建失败。
     // Reserve the HTTP task before starting the radio to avoid WiFi heap fragmentation.
-    http.stack_size = 12288; http.max_uri_handlers = 18; http.max_open_sockets = 3;
-    http.recv_wait_timeout = 15;
-    http.send_wait_timeout = 15;
+    http.stack_size = 12288; http.max_uri_handlers = 18; http.max_open_sockets = 5;
+    http.recv_wait_timeout = 30;
+    http.send_wait_timeout = 30;
     http.task_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     http.lru_purge_enable = true;
     ESP_LOGI("transfer", "http start internal free=%u largest=%u psram free=%u",

@@ -63,8 +63,8 @@
 #include "book_title.h"
 #include "book_ticket.h"
 #include "book_excerpt.h"
-#include "ui_home_widget.h"
-#include "ui_home_clock.h"
+#include "book_highlights.h"
+#include "esp_random.h"
 #include "ui_wallpaper.h"
 #include "ui_avatar.h"
 #include "read_pico_pmu.h"
@@ -82,9 +82,6 @@
 #include "ui_kit.h"
 #include "ui_root_style.h"
 #include "ui_nav.h"
-#if KIIKO_BOARD_METALIO47
-#include "app_weread.h"
-#endif
 
 typedef struct {
     char path[BOOK_STORE_PATH_MAX];
@@ -127,27 +124,17 @@ static bool s_clock_pending;
 static int64_t s_clock_minute=-2;
 static uint32_t s_reading_days[31];
 static struct tm s_date;
-static enum { HOME_ROOT,HOME_COMPONENT,HOME_GOAL,HOME_TIME } s_view;
-static app_home_component_t s_component_browse;
-static bool s_component_pending;
-static EpdRect s_component_dirty;
-static const app_home_component_t s_components[]={APP_HOME_MOON,APP_HOME_CLOCK,APP_HOME_KEHAI,APP_HOME_CAT,APP_HOME_DALI,APP_HOME_ASTERISK,APP_HOME_HOUSE,APP_HOME_FOLDER};
-#define HOME_COMPONENT_OPTIONS (sizeof(s_components)/sizeof(s_components[0]))
-static bool s_time_pending;
-static struct tm s_time_date;
-static int64_t s_time_stamp=-1;
-static bool s_widget_pending;
-static struct tm s_widget_date,s_widget_shown;
-static int64_t s_widget_stamp=-1;
-static unsigned s_widget_phase,s_widget_phase_shown,s_time_phase,s_time_phase_shown;
-static int64_t s_motion_ms=-100;
-typedef struct {unsigned start,last,steps;int64_t stamp;int view;bool valid;} clock_trail_t;
-static clock_trail_t s_widget_trail,s_time_trail;
+static enum { HOME_ROOT,HOME_GOAL } s_view;
+static EXT_RAM_BSS_ATTR uint16_t s_hl_order[BOOK_HIGHLIGHT_MAX];
+static EXT_RAM_BSS_ATTR book_highlight_t s_hl_item;
+#define HL_MAX_WRAPPED_LINES 24
+static EXT_RAM_BSS_ATTR char s_hl_lines[HL_MAX_WRAPPED_LINES][160];
+static int s_hl_text_page,s_hl_text_pages;
+static size_t s_hl_count,s_hl_cursor;
+static uint32_t s_hl_rev=UINT32_MAX;
+static bool s_hl_random,s_hl_mode_loaded;
 static uint8_t s_goal_draft;
-static bool s_save_error,s_folder_attempted;
-static uint8_t *s_folder;
-static bool s_folder_fast;
-static uint32_t s_folder_key;
+static bool s_save_error;
 static char s_excerpt[BOOK_EXCERPT_CAP];
 static EXT_RAM_BSS_ATTR uint8_t s_avatar[60*60];
 static bool s_avatar_ready,s_avatar_pending;
@@ -156,6 +143,12 @@ static EpdRect s_pressed;
 static bool s_press_pending;
 static EpdRect continue_card_rect(void) { return (EpdRect){36,184,612,378}; }
 static EpdRect continue_card_hit_rect(void) { return (EpdRect){24,172,636,402}; }
+static EpdRect highlight_card_rect(void) { return (EpdRect){36,632,612,396}; }
+static EpdRect hl_mode_rect(void) { return (EpdRect){386,648,130,42}; }
+static EpdRect hl_body_rect(void) { return (EpdRect){48,706,588,238}; }
+static EpdRect hl_prev_rect(void) { return (EpdRect){52,956,118,52}; }
+static EpdRect hl_source_rect(void) { return (EpdRect){176,956,332,52}; }
+static EpdRect hl_next_rect(void) { return (EpdRect){514,956,118,52}; }
 static bool continue_card_pressed(void) { return s_press_pending && s_pressed.height == 378; }
 static EpdRect control_feedback_area(EpdRect control) {
     return control.height == 378 ? (EpdRect){56,270,184,252} : control;
@@ -163,24 +156,7 @@ static EpdRect control_feedback_area(EpdRect control) {
 static bool s_reading_days_valid;
 static bool s_home_force_full_once;
 static uint32_t s_cached_progress_revision=UINT32_MAX;
-static uint8_t *s_clock_base_cache;
-static bool s_clock_base_attempted;
-#if KIIKO_BOARD_METALIO47
-static int64_t s_component_warm_after_ms;
-#endif
-void app_home_release_clock_cache(void) {
-    ui_home_clock_bind_base_cache(NULL,0);
-    free(s_clock_base_cache);s_clock_base_cache=NULL;s_clock_base_attempted=false;
-}
-static void clock_base_prepare(void){
-    app_home_component_t component=s_view==HOME_COMPONENT?s_component_browse:app_settings_home_component();
-    bool eligible=component!=APP_HOME_FOLDER;
-    if(s_clock_base_cache||s_clock_base_attempted||!eligible)return;
-    s_clock_base_attempted=true;
-    if(heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<UI_HOME_CLOCK_BASE_CACHE_BYTES+2u*1024u*1024u)return;
-    s_clock_base_cache=heap_caps_malloc(UI_HOME_CLOCK_BASE_CACHE_BYTES,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-    ui_home_clock_bind_base_cache(s_clock_base_cache,s_clock_base_cache?UI_HOME_CLOCK_BASE_CACHE_BYTES:0);
-}
+void app_home_release_clock_cache(void) {}
 
 static home_book_t *book_at(int index);
 
@@ -314,7 +290,6 @@ static void remember_scan_state(const read_pico_sd_info_t *sd) {
 
 static home_book_t *book_at(int index) { return index ? &s_recent[index - 1] : &s_current; }
 static void clear_cover_cache(bool keep_rasters) {
-    free(s_folder);s_folder=NULL;s_folder_key=0;s_folder_attempted=false;
     for (int i = 0; i < 7; ++i) {
         if (!keep_rasters) {
             free(s_cover_cache[i].pixels);
@@ -436,77 +411,6 @@ static bool date_now(struct tm *out) {
     if(now<1704067200) {memset(out,0,sizeof(*out));return false;}
     now+=8*3600;gmtime_r(&now,out);return true;
 }
-static int64_t date_stamp(const struct tm *d) {return ((int64_t)d->tm_year*366+d->tm_yday)*86400+d->tm_hour*3600+d->tm_min*60+d->tm_sec;}
-static unsigned clock_phase_now(struct tm *date) {
-    struct timeval now;
-    if(!gettimeofday(&now,NULL)&&now.tv_sec>=1704067200){time_t local=now.tv_sec+8*3600;gmtime_r(&local,date);return date->tm_sec*10+(unsigned)now.tv_usec/100000;}
-    return (unsigned)date->tm_sec*10;
-}
-static bool clock_motion_due(app_ctx_t *ctx){return ctx->now_ms<=0||ctx->now_ms<s_motion_ms||ctx->now_ms-s_motion_ms>=100;}
-static unsigned component_index(app_home_component_t component) {
-    for(unsigned i=0;i<HOME_COMPONENT_OPTIONS;++i)if(s_components[i]==component)return i;
-    return 0;
-}
-static ui_home_clock_style_t clock_style(app_home_component_t component) {
-    // 浏览顺序独立于稳定设置编号，避免旧选择错配。/ Keep browsing order separate from persisted IDs.
-    switch(component){
-        case APP_HOME_MOON:return UI_HOME_CLOCK_MOON;
-        case APP_HOME_KEHAI:return UI_HOME_CLOCK_KEHAI;
-        case APP_HOME_CAT:return UI_HOME_CLOCK_CAT;
-        case APP_HOME_DALI:return UI_HOME_CLOCK_DALI;
-        case APP_HOME_ASTERISK:return UI_HOME_CLOCK_ASTERISK;
-        case APP_HOME_HOUSE:return UI_HOME_CLOCK_HOUSE;
-        default:return UI_HOME_CLOCK_PS1995;
-    }
-}
-static void clock_draw_region(uint8_t *fb,EpdRect bounds,const struct tm *date,bool binary,ui_home_clock_style_t style,EpdRect clip,unsigned phase){
-    clock_trail_t *trail=s_view==HOME_TIME?&s_time_trail:&s_widget_trail;
-    int64_t stamp=date_stamp(date);
-    if(style!=UI_HOME_CLOCK_KEHAI){trail->valid=false;ui_home_clock_phase_draw_region(fb,bounds,date,binary,style,clip,phase);return;}
-    if(!trail->valid||trail->view!=s_view||stamp<trail->stamp){*trail=(clock_trail_t){.start=phase,.last=phase,.stamp=stamp,.view=s_view,.valid=true};}
-    else {unsigned added=(phase+600-trail->last)%600;trail->steps=stamp-trail->stamp>=60?600:trail->steps+added;if(trail->steps>600)trail->steps=600;trail->last=phase;}
-    // 保留同一页面上的圆环，分钟更新只重画表盘目标；离页重新开始。
-    // Retain the ring on this page through minute hand updates; start anew on a view change.
-    ui_home_clock_trail_draw_region(fb,bounds,date,binary,style,clip,phase,trail->start,trail->steps);
-}
-static const char *component_name(app_home_component_t component) {return component==APP_HOME_FOLDER?"最近阅读书夹":ui_home_clock_name(clock_style(component));}
-static EpdRect time_clock_bounds(void) {return(EpdRect){122,275,460,503};}
-static EpdRect component_clock_bounds(void){return s_view==HOME_COMPONENT?(EpdRect){141,294,420,460}:(EpdRect){24,640,320,350};}
-static EpdRect component_clock_graphics(void){return s_view==HOME_COMPONENT?component_clock_bounds():(EpdRect){24,640,320,326};}
-static bool visible_motion_clock(void){
-    return(s_view==HOME_ROOT&&ui_home_clock_has_motion(clock_style(app_settings_home_component())))
-#if KIIKO_BOARD_METALIO47
-        ;
-#else
-        ||(s_view==HOME_COMPONENT&&ui_home_clock_has_motion(clock_style(s_component_browse)));
-#endif
-}
-#if KIIKO_BOARD_METALIO47
-static void component_prepare_neighbor(app_ctx_t *ctx) {
-    if(s_view!=HOME_COMPONENT||s_component_pending||!s_clock_base_cache||ctx->consumed||
-       (ctx->touch&&ctx->touch->touched)||ctx->now_ms<s_component_warm_after_ms)return;
-    // 空闲时每轮只准备一个邻近样式；临时画布不接触正在显示的front/back。
-    // Prepare at most one neighboring style per idle interval, leaving the displayed front/back untouched.
-    s_component_warm_after_ms=ctx->now_ms+600;
-    EpdRect bounds=component_clock_bounds();bool binary=app_settings_main_fast_refresh();
-    unsigned current=component_index(s_component_browse);
-    for(unsigned step=1;step<HOME_COMPONENT_OPTIONS;++step) {
-        unsigned offset=(step+1)/2;
-        unsigned index=(current+HOME_COMPONENT_OPTIONS+(step&1?offset:HOME_COMPONENT_OPTIONS-offset))%HOME_COMPONENT_OPTIONS;
-        app_home_component_t component=s_components[index];
-        if(component==APP_HOME_FOLDER)continue;
-        ui_home_clock_style_t style=clock_style(component);
-        if(ui_home_clock_preview_cached(bounds,binary,style))continue;
-        const size_t bytes=(size_t)epd_width()*epd_height()/2;
-        if(heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<bytes+2u*1024u*1024u)return;
-        uint8_t *scratch=heap_caps_malloc(bytes,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-        if(!scratch)return;
-        ui_fill_rect_fast(bounds,0xff,scratch);
-        ui_home_clock_preview_draw(scratch,bounds,binary,style);
-        free(scratch);return;
-    }
-}
-#endif
 static void refresh_days(void) {
     s_reading_days_valid=date_now(&s_date)&&book_ticket_month_days(s_date.tm_year+1900,s_date.tm_mon+1,s_reading_days);
     if(!s_reading_days_valid)memset(s_reading_days,0,sizeof(s_reading_days));
@@ -571,33 +475,6 @@ static unsigned folder_books(home_book_t *books[3]) {
             books[n++]=&s_recent[i];
     return n;
 }
-static uint32_t folder_key(void) {
-    home_book_t *books[3];unsigned n=folder_books(books);uint32_t hash=2166136261u;
-    for(unsigned i=0;i<n;++i) {
-        for(const char *p=books[i]->path;*p;++p)hash=(hash^(uint8_t)*p)*16777619u;
-        struct stat st;
-        if(!stat(books[i]->path,&st)) { hash=(hash^(uint32_t)st.st_size)*16777619u;hash=(hash^(uint32_t)st.st_mtime)*16777619u; }
-    }
-    hash=(hash^n)*16777619u;hash=(hash^app_settings_main_fast_refresh())*16777619u;
-    return (hash^app_settings_system_contrast())*16777619u;
-}
-static bool prepare_folder(void) {
-    home_book_t *books[3];unsigned n=folder_books(books);ui_home_cover_t covers[3]={0};
-    for(unsigned i=0;i<n;++i) {
-        covers[i]=(ui_home_cover_t){books[i]->cover,books[i]->cover_width,books[i]->cover_height,
-            books[i]->cover_fast?(books[i]->cover_width+7)/8:books[i]->cover_width,books[i]->cover_fast};
-    }
-    const bool fast=app_settings_main_fast_refresh();
-    size_t size=fast?UI_HOME_FOLDER_BW_BYTES:UI_HOME_FOLDER_GRAY_BYTES;
-    s_folder_attempted=true;
-    if(heap_caps_get_free_size(MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)<size+224000+768*1024)return false;
-    uint8_t *out=heap_caps_malloc(size,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT);
-    uint8_t *scratch=out?heap_caps_malloc(224000,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT):NULL;
-    bool ok=out&&scratch&&ui_home_folder_compose(out,scratch,covers,n,fast);
-    free(scratch);
-    if(!ok){free(out);return false;}
-    free(s_folder);s_folder=out;s_folder_fast=fast;s_folder_key=folder_key();return true;
-}
 static void avatar_prepare_state(void) {
     const char *path=app_settings_avatar_path();
     if(pico_boot_recovery()||!path[0]){ui_avatar_request("",60);s_avatar_ready=s_avatar_pending=false;s_avatar_path[0]=0;return;}
@@ -639,6 +516,209 @@ static int title_lines(uint8_t *fb,const char *text,uint8_t background) {
     }
     for(unsigned i=0;i<2;++i)if(lines[i][0])ui_text_fixed_context_aa_vc(fb,264,312+44*i,px,lines[i],text,EPD_DRAW_ALIGN_LEFT,0,background);
     return lines[1][0]?2:1;
+}
+static void home_highlights_rebuild_order(uint32_t keep_id) {
+    size_t n = book_highlights_count();
+    if (n > BOOK_HIGHLIGHT_MAX) n = BOOK_HIGHLIGHT_MAX;
+    for (size_t i = 0; i < n; ++i) s_hl_order[i] = (uint16_t)i;
+    if (s_hl_random && n > 1) {
+        for (size_t i = n - 1; i > 0; --i) {
+            size_t j = (size_t)(esp_random() % (uint32_t)(i + 1));
+            uint16_t tmp = s_hl_order[i];
+            s_hl_order[i] = s_hl_order[j];
+            s_hl_order[j] = tmp;
+        }
+    }
+    s_hl_count = n;
+    s_hl_cursor = 0;
+    if (keep_id && n > 0) {
+        book_highlight_t tmp;
+        for (size_t i = 0; i < n; ++i) {
+            if (book_highlights_get(s_hl_order[i], &tmp) && tmp.id == keep_id) {
+                s_hl_cursor = i;
+                break;
+            }
+        }
+    }
+}
+static void home_highlights_load_current(void) {
+    uint32_t prev_id = s_hl_item.id;
+    if (!s_hl_count || s_hl_cursor >= s_hl_count ||
+        !book_highlights_get(s_hl_order[s_hl_cursor], &s_hl_item)) {
+        memset(&s_hl_item, 0, sizeof(s_hl_item));
+        s_hl_text_page = 0;
+        s_hl_text_pages = 0;
+    } else if (s_hl_item.id != prev_id) {
+        s_hl_text_page = 0;
+        s_hl_text_pages = 1;
+    }
+}
+static void home_highlights_sync(bool force_rebuild) {
+    if (!s_hl_mode_loaded) {
+        s_hl_random = book_highlights_home_random();
+        s_hl_mode_loaded = true;
+    }
+    book_highlights_reload();
+    uint32_t rev = book_highlights_revision();
+    size_t count = book_highlights_count();
+    if (count > BOOK_HIGHLIGHT_MAX) count = BOOK_HIGHLIGHT_MAX;
+    if (force_rebuild || rev != s_hl_rev || count != s_hl_count) {
+        s_hl_rev = rev;
+        home_highlights_rebuild_order(0);
+        home_highlights_load_current();
+    }
+}
+static void home_highlights_step(int dir) {
+    if (s_hl_count < 2) return;
+    if (dir > 0) {
+        if (s_hl_cursor + 1 >= s_hl_count) {
+            if (s_hl_random) {
+                uint16_t prev_idx = s_hl_order[s_hl_count - 1];
+                home_highlights_rebuild_order(0);
+                if (s_hl_count > 1 && s_hl_order[0] == prev_idx) {
+                    uint16_t swap = s_hl_order[0];
+                    s_hl_order[0] = s_hl_order[1];
+                    s_hl_order[1] = swap;
+                }
+            } else {
+                s_hl_cursor = 0;
+            }
+        } else {
+            ++s_hl_cursor;
+        }
+    } else {
+        s_hl_cursor = s_hl_cursor ? s_hl_cursor - 1 : s_hl_count - 1;
+    }
+    home_highlights_load_current();
+}
+static int wrap_highlight_lines(const char *text, int px, int max_width, int max_lines) {
+    memset(s_hl_lines, 0, sizeof(s_hl_lines));
+    int row = 0;
+    for (const uint8_t *p = (const uint8_t *)text; *p && row < max_lines;) {
+        if (*p == '\r' || *p == '\n') {
+            if (s_hl_lines[row][0]) {
+                if (++row >= max_lines) {
+                    int last_row = max_lines - 1;
+                    while (s_hl_lines[last_row][0] && ui_text_fixed_context_width_px(px, s_hl_lines[last_row], text) > max_width - px) {
+                        size_t len = strlen(s_hl_lines[last_row]) - 1;
+                        while (len && ((uint8_t)s_hl_lines[last_row][len] & 0xc0) == 0x80) --len;
+                        s_hl_lines[last_row][len] = 0;
+                    }
+                    strlcat(s_hl_lines[last_row], "…", sizeof(s_hl_lines[last_row]));
+                    break;
+                }
+            }
+            ++p;
+            continue;
+        }
+        unsigned n = *p < 128 ? 1 : *p < 0xe0 ? 2 : *p < 0xf0 ? 3 : 4;
+        size_t used = strlen(s_hl_lines[row]);
+        if (strnlen((const char *)p, n) < n || used + n >= sizeof(s_hl_lines[row])) break;
+        memcpy(s_hl_lines[row] + used, p, n);
+        s_hl_lines[row][used + n] = 0;
+        if (ui_text_fixed_context_width_px(px, s_hl_lines[row], text) > max_width) {
+            s_hl_lines[row][used] = 0;
+            if (!used) { p += n; continue; }
+            bool closing = strchr(",.!?;:)]}", *p) != NULL ||
+                (n == 3 && p[0] == 0xe3 && p[1] == 0x80 && (p[2] == 0x81 || p[2] == 0x82 || p[2] == 0x89 || p[2] == 0x91)) ||
+                (n == 3 && p[0] == 0xef && p[1] == 0xbc && (p[2] == 0x8c || p[2] == 0x89 || p[2] == 0x81 || p[2] == 0x9b || p[2] == 0x9f));
+            if (row + 1 < max_lines && closing && used > 0) {
+                size_t last = used - 1;
+                while (last && ((uint8_t)s_hl_lines[row][last] & 0xc0) == 0x80) --last;
+                size_t tail = used - last;
+                if (tail < sizeof(s_hl_lines[row + 1])) {
+                    memcpy(s_hl_lines[row + 1], s_hl_lines[row] + last, tail);
+                    s_hl_lines[row + 1][tail] = 0;
+                    s_hl_lines[row][last] = 0;
+                }
+            }
+            if (++row >= max_lines) {
+                int last_row = max_lines - 1;
+                while (s_hl_lines[last_row][0] && ui_text_fixed_context_width_px(px, s_hl_lines[last_row], text) > max_width - px) {
+                    size_t len = strlen(s_hl_lines[last_row]) - 1;
+                    while (len && ((uint8_t)s_hl_lines[last_row][len] & 0xc0) == 0x80) --len;
+                    s_hl_lines[last_row][len] = 0;
+                }
+                strlcat(s_hl_lines[last_row], "…", sizeof(s_hl_lines[last_row]));
+                break;
+            }
+            continue;
+        }
+        p += n;
+    }
+    int used_rows = 0;
+    for (int i = 0; i < max_lines; ++i) if (s_hl_lines[i][0]) used_rows = i + 1;
+    return used_rows;
+}
+static void render_highlight_card(uint8_t *fb) {
+    const EpdRect card = highlight_card_rect();
+    const uint8_t card_gray = 0xff;
+    ui_root_card(fb, card, 28);
+    home_frame(fb, card, 28);
+    label_on(fb, 60, 669, 24, "“ 划线回顾", EPD_DRAW_ALIGN_LEFT, 0x50, card_gray);
+    EpdRect mode_box = hl_mode_rect();
+    ui_fill_round_rect(fb, mode_box, 21, 0xe8);
+    ui_draw_round_rect(fb, mode_box, 21, 0x78);
+    label_on(fb, mode_box.x + mode_box.width / 2, mode_box.y + mode_box.height / 2, 20,
+             s_hl_random ? "随机浏览" : "顺序浏览", EPD_DRAW_ALIGN_CENTER, 0x20, 0xe8);
+    char counter[24];
+    if (s_hl_count) snprintf(counter, sizeof(counter), "%u / %u", (unsigned)s_hl_cursor + 1, (unsigned)s_hl_count);
+    else snprintf(counter, sizeof(counter), "0 / 0");
+    label_on(fb, 624, 669, 20, counter, EPD_DRAW_ALIGN_RIGHT, 0x60, card_gray);
+    ui_draw_separator(fb, 702, 60, 564, 0x50);
+    if (!s_hl_count || !s_hl_item.text[0]) {
+        s_hl_text_pages = 0;
+        s_hl_text_page = 0;
+        label_on(fb, 342, 816, 28, "暂无阅读划线", EPD_DRAW_ALIGN_CENTER, 0x30, card_gray);
+        label_on(fb, 342, 862, 22, "阅读正文时长按句子即可保存划线", EPD_DRAW_ALIGN_CENTER, 0x60, card_gray);
+    } else {
+        const int px = 28, step = 46, per_page = 4;
+        int total_rows = wrap_highlight_lines(s_hl_item.text, px, 556, HL_MAX_WRAPPED_LINES);
+        if (total_rows <= per_page) {
+            s_hl_text_pages = 1;
+            s_hl_text_page = 0;
+            int block_h = total_rows > 0 ? (total_rows - 1) * step : 0;
+            int y0 = 720 + (216 - block_h) / 2;
+            for (int i = 0; i < total_rows; ++i) {
+                if (s_hl_lines[i][0])
+                    ui_text_fixed_context_aa_vc(fb, 64, y0 + i * step, px, s_hl_lines[i], s_hl_item.text, EPD_DRAW_ALIGN_LEFT, 0, card_gray);
+            }
+        } else {
+            int pages = (total_rows + per_page - 1) / per_page;
+            if (s_hl_text_page < 0 || s_hl_text_page >= pages) s_hl_text_page = 0;
+            s_hl_text_pages = pages;
+            int first = s_hl_text_page * per_page;
+            int end = first + per_page;
+            if (end > total_rows) end = total_rows;
+            for (int i = first; i < end; ++i) {
+                if (s_hl_lines[i][0])
+                    ui_text_fixed_context_aa_vc(fb, 64, 738 + (i - first) * step, px, s_hl_lines[i], s_hl_item.text, EPD_DRAW_ALIGN_LEFT, 0, card_gray);
+            }
+            char hint[48];
+            if (s_hl_text_page + 1 < pages)
+                snprintf(hint, sizeof(hint), "第 %d/%d 页 · 点按看下页 ›", s_hl_text_page + 1, pages);
+            else
+                snprintf(hint, sizeof(hint), "第 %d/%d 页 · 点按回第 1 页", s_hl_text_page + 1, pages);
+            label_on(fb, 342, 924, 18, hint, EPD_DRAW_ALIGN_CENTER, 0x60, card_gray);
+        }
+    }
+    ui_draw_separator(fb, 946, 60, 564, 0xe0);
+    if (s_hl_count > 0) {
+        EpdRect prev_box = hl_prev_rect();
+        EpdRect src_box = hl_source_rect();
+        EpdRect next_box = hl_next_rect();
+        if (s_hl_count > 1) {
+            label_on(fb, prev_box.x + prev_box.width / 2, prev_box.y + prev_box.height / 2, 22, "‹ 上一条", EPD_DRAW_ALIGN_CENTER, 0x20, card_gray);
+            label_on(fb, next_box.x + next_box.width / 2, next_box.y + next_box.height / 2, 22, "下一条 ›", EPD_DRAW_ALIGN_CENTER, 0x20, card_gray);
+        }
+        char source[144];
+        if (s_hl_item.title[0]) snprintf(source, sizeof(source), "《%s》", s_hl_item.title);
+        else snprintf(source, sizeof(source), "查看原文");
+        fit(source, 21, 316);
+        label_on(fb, src_box.x + src_box.width / 2, src_box.y + src_box.height / 2, 21, source, EPD_DRAW_ALIGN_CENTER, 0x30, card_gray);
+    } else {
+        label_on(fb, 342, 982, 21, "支持顺序或随机漫游已保存划线", EPD_DRAW_ALIGN_CENTER, 0x60, card_gray);
+    }
 }
 static void render_root(uint8_t *fb) {
 #ifdef KIIKO_LOCAL_LATENCY
@@ -688,25 +768,8 @@ static void render_root(uint8_t *fb) {
     } else label_on(fb,342,410,23,"打开一本书后，会在这里继续阅读",EPD_DRAW_ALIGN_CENTER,0x60,card_gray);
     HOME_STAGE("card_body");
     ui_draw_separator(fb,606,36,612,0x50);
-    if(app_settings_home_component()==APP_HOME_FOLDER) {
-        ui_home_folder_draw(fb,s_folder,s_folder_fast,(EpdRect){24,604,320,350});
-        label(fb,184,985,22,"最近阅读",EPD_DRAW_ALIGN_CENTER,0x50);
-    } else {
-        clock_draw_region(fb,(EpdRect){24,640,320,350},&s_date,app_settings_main_fast_refresh(),clock_style(app_settings_home_component()),(EpdRect){24,640,320,326},s_widget_phase);
-        label(fb,184,985,22,component_name(app_settings_home_component()),EPD_DRAW_ALIGN_CENTER,0x50);
-    }
-    HOME_STAGE("component");
-    if(s_reading_days_valid) {
-        static const char *const wd[]={"星期日","星期一","星期二","星期三","星期四","星期五","星期六"};
-        snprintf(value,sizeof(value),"%d月%d日",s_date.tm_mon+1,s_date.tm_mday);
-        label(fb,354,665,30,value,EPD_DRAW_ALIGN_LEFT,0);
-        label(fb,642,665,24,wd[s_date.tm_wday],EPD_DRAW_ALIGN_RIGHT,0x50);
-        int start=(s_date.tm_wday+7-(s_date.tm_mday-1)%7)%7;
-        int rows=(start+month_length(&s_date)+6)/7;
-        calendar(fb,375,754,42,rows==6?38:48,26,app_settings_home_goal_minutes()*60);
-    } else label(fb,496,754,22,"请先设置日期与时间",EPD_DRAW_ALIGN_CENTER,0x60);
-    label(fb,642,985,22,"· 已闭环",EPD_DRAW_ALIGN_RIGHT,0x50);
-    HOME_STAGE("calendar");
+    render_highlight_card(fb);
+    HOME_STAGE("highlight");
     ui_nav_draw(fb,0);
     HOME_STAGE("nav");
 #undef HOME_STAGE
@@ -738,156 +801,28 @@ static void render_goal(uint8_t *fb) {
     if(s_save_error)label(fb,342,990,23,"保存未完成，请再试一次",EPD_DRAW_ALIGN_CENTER,0x30);
     ui_fill_round_rect(fb,(EpdRect){36,1008,612,72},28,0x20);label(fb,342,1044,28,"保存",EPD_DRAW_ALIGN_CENTER,0xff);
 }
-static void render_component_controls(uint8_t *fb) {
-    circle_frame(fb,68,504,32);circle_frame(fb,616,504,32);
-    ui_draw_icon(fb,68,504,34,UI_ICON_CHEVRON_LEFT,0x30);ui_draw_icon(fb,616,504,34,UI_ICON_CHEVRON_RIGHT,0x30);
-    bool current=s_component_browse==app_settings_home_component();
-    bool pressed=s_press_pending&&s_pressed.y==996;
-    ui_fill_round_rect(fb,(EpdRect){36,996,612,76},38,pressed?0xe0:0x20);
-    label(fb,342,1034,30,current?"返回首页":"使用此样式",EPD_DRAW_ALIGN_CENTER,pressed?0x20:0xff);
-}
-static void render_components_body(uint8_t *fb) {
-    if(s_component_browse==APP_HOME_FOLDER)ui_home_folder_draw(fb,s_folder,s_folder_fast,(EpdRect){132,282,420,459});
-    else {
-#if KIIKO_BOARD_METALIO47
-        ui_home_clock_preview_draw(fb,(EpdRect){141,294,420,460},app_settings_main_fast_refresh(),clock_style(s_component_browse));
-#else
-        clock_draw_region(fb,(EpdRect){141,294,420,460},&s_date,app_settings_main_fast_refresh(),clock_style(s_component_browse),(EpdRect){141,294,420,460},s_widget_phase);
-#endif
-    }
-    label(fb,342,787,36,component_name(s_component_browse),EPD_DRAW_ALIGN_CENTER,0);
-    unsigned selected=component_index(s_component_browse);
-    static const char *const details[]={"圆形表盘，十二个月相刻度","圆滑短底座，清晰数字表盘","短时针、长分针，圆点为秒针","猫眼左右转动，没有尾巴","柔软轮廓，弯曲的罗马数字","深灰放射图案，白色指针配细描边","尖屋顶、圆形开口，四个数字刻度","三本最近阅读，透过磨砂书夹显示"};
-    label(fb,342,838,23,details[selected],EPD_DRAW_ALIGN_CENTER,0x60);
-    for(unsigned i=0;i<HOME_COMPONENT_OPTIONS;++i)epd_fill_circle(342-(HOME_COMPONENT_OPTIONS-1)*12+i*24,909,i==selected?6:4,i==selected?0x20:app_settings_main_fast_refresh()?0x60:0xc0,fb);
-    char value[24];snprintf(value,sizeof(value),"%u / %u",selected+1,(unsigned)HOME_COMPONENT_OPTIONS);label(fb,342,953,23,value,EPD_DRAW_ALIGN_CENTER,0x60);
-    bool current=s_component_browse==app_settings_home_component();
-    if(s_save_error)label(fb,342,1008,23,"保存未完成，请再试一次",EPD_DRAW_ALIGN_CENTER,0x30);
-    else if(current)label(fb,342,1008,23,"当前使用",EPD_DRAW_ALIGN_CENTER,0x50);
-    render_component_controls(fb);
-}
-static void render_components(uint8_t *fb) {
-    header(fb,"首页组件");label(fb,36,195,24,"选择你喜欢的样式",EPD_DRAW_ALIGN_LEFT,0x60);
-    render_components_body(fb);
-}
-static void render_time_value(uint8_t *fb,const struct tm *date) {
-    char value[18];if(s_reading_days_valid)snprintf(value,sizeof(value),"%02d:%02d:%02d",date->tm_hour,date->tm_min,date->tm_sec);else snprintf(value,sizeof(value),"--:--:--");
-    int px=72;while(px>36&&ui_text_fixed_width_px(px,value)>540)--px;
-    ui_fill_rect_fast((EpdRect){72,840,540,98},0xff,fb);label(fb,342,884,px,value,EPD_DRAW_ALIGN_CENTER,0);
-}
-static void render_time(uint8_t *fb) {
-    header(fb,"时间");char value[64];
-    if(s_reading_days_valid)snprintf(value,sizeof(value),"%d年%d月%d日",s_date.tm_year+1900,s_date.tm_mon+1,s_date.tm_mday);else snprintf(value,sizeof(value),"请先设置日期与时间");
-    label(fb,342,219,30,value,EPD_DRAW_ALIGN_CENTER,0x50);
-    clock_draw_region(fb,time_clock_bounds(),&s_date,app_settings_main_fast_refresh(),clock_style(app_settings_home_component()),time_clock_bounds(),s_time_phase);
-    label(fb,342,804,32,component_name(app_settings_home_component()),EPD_DRAW_ALIGN_CENTER,0x30);
-    render_time_value(fb,&s_date);label(fb,342,975,23,"北京时间 · 24小时制",EPD_DRAW_ALIGN_CENTER,0x60);
-    bool pressed=s_press_pending&&s_pressed.y==996;
-    ui_fill_round_rect(fb,(EpdRect){36,996,612,76},38,pressed?0xe0:0x20);label(fb,342,1034,30,"切换时钟样式",EPD_DRAW_ALIGN_CENTER,pressed?0x20:0xff);
-}
 static void render(app_ctx_t *ctx,uint8_t *fb) {
     (void)ctx;ui_clear_page(fb);ui_fill_rect_fast((EpdRect){0,0,UI_LOCK_WIDTH,UI_LOCK_HEIGHT},0xff,fb);
-    if(s_view==HOME_GOAL){s_widget_trail.valid=s_time_trail.valid=false;}
-    s_widget_phase=s_time_phase=clock_phase_now(&s_date);
-    if(s_view==HOME_ROOT){ui_root_background(fb);ui_fill_round_rect(fb,(EpdRect){24,632,320,374},24,UI_GRAY_WHITE);ui_fill_round_rect(fb,(EpdRect){354,632,300,374},24,UI_GRAY_WHITE);render_root(fb);}else if(s_view==HOME_GOAL)render_goal(fb);else if(s_view==HOME_TIME)render_time(fb);else render_components(fb);
-    if(s_press_pending && !continue_card_pressed())ui_draw_selected_round_rect(fb,s_pressed,s_pressed.width==60?30:s_pressed.width==64?32:s_pressed.width==86?43:s_pressed.height==76?38:20);
+    if(s_view==HOME_ROOT){ui_root_background(fb);render_root(fb);}else render_goal(fb);
+    if(s_press_pending && !continue_card_pressed())ui_draw_selected_round_rect(fb,s_pressed,s_pressed.width==60?30:s_pressed.width==86?43:s_pressed.height==42?21:s_pressed.height==52?26:s_pressed.height==72?28:20);
     if(s_view!=HOME_ROOT)ui_nav_draw(fb,0);
-}
-static enum EpdDrawError present_clock_area(app_ctx_t *ctx,EpdRect area) {
-    // 脏行和脏列交集包含未变化灰底，必须使用等灰保持表，不能重刷该矩形。
-    // Dirty-row/column intersections include unchanged grays; hold those pairs instead of driving the rectangle.
-    const bool binary=app_settings_main_fast_refresh();
-    return update_display_area_diff_with(ctx->hl,
-        binary?display_main_bw_waveform():display_main_gray_waveform(),binary?MODE_DU:MODE_GL16,area);
-}
-static enum EpdDrawError present_clock_motion(app_ctx_t *ctx,EpdRect area) {
-    // 秒针只扫变化圆点的短相位；灰底等值保持，不刷框、不重排整页。
-    // Short phases drive only changed dot pixels, holding the gray face without a frame or whole-page paint.
-    return update_display_area_diff_with(ctx->hl,&E0470_FOLLOW_WAVEFORM,MODE_DU,area);
 }
 static bool present(app_ctx_t *ctx,app_redraw_t redraw) {
     if(redraw==APP_REDRAW_NONE)return true;
     int64_t minute=ui_nav_clock_minute();
-    if(redraw==APP_REDRAW_AREA&&s_view==HOME_COMPONENT&&(s_component_pending||s_area.width==64||s_area.height==76)) {
-        if(s_component_pending)s_area=s_component_dirty;
-        ui_fill_rect_fast(s_area,0xff,ctx->fb);
-        if(s_component_pending){s_widget_phase=clock_phase_now(&s_date);render_components_body(ctx->fb);}
-        else render_component_controls(ctx->fb);
-        if(s_press_pending)ui_draw_selected_round_rect(ctx->fb,s_pressed,s_pressed.width==64?32:38);
-        enum EpdDrawError result=present_clock_area(ctx,s_area);guard_draw_result(ctx->hl,result);
-#if KIIKO_BOARD_METALIO47
-        s_component_warm_after_ms=esp_timer_get_time()/1000+600;
-#endif
-        if(result==EPD_DRAW_SUCCESS){s_component_pending=false;s_component_dirty=(EpdRect){0};if(visible_motion_clock()){s_widget_shown=s_date;s_widget_stamp=date_stamp(&s_date);s_widget_phase_shown=s_widget_phase;s_motion_ms=ctx->now_ms;}}
-        return true;
-    }
-    if(redraw==APP_REDRAW_AREA&&s_widget_pending&&visible_motion_clock()){
-        s_widget_pending=false;bool repair=s_widget_stamp<0;bool whole=repair||s_widget_date.tm_min!=s_widget_shown.tm_min||s_widget_date.tm_hour!=s_widget_shown.tm_hour;
-        ui_home_clock_style_t style=clock_style(s_view==HOME_COMPONENT?s_component_browse:app_settings_home_component());
-        bool skipped=style==UI_HOME_CLOCK_KEHAI&&(s_widget_phase+600-s_widget_phase_shown)%600>20;
-        EpdRect box=component_clock_bounds(),dirty=whole||skipped?component_clock_graphics():ui_home_clock_motion_area(box,s_widget_phase_shown,s_widget_phase,style);
-        clock_draw_region(ctx->fb,box,&s_widget_date,app_settings_main_fast_refresh(),style,dirty,s_widget_phase);
-        if(minute!=s_clock_minute){ui_fill_rect_fast((EpdRect){24,18,156,44},0xff,ctx->fb);ui_nav_clock_draw(ctx->fb);dirty=ui_rect_union(dirty,(EpdRect){24,18,156,44});}
-        enum EpdDrawError result=repair?present_clock_area(ctx,dirty):present_clock_motion(ctx,dirty);
-        guard_draw_result(ctx->hl,result);
-        if(result==EPD_DRAW_SUCCESS){s_widget_shown=s_widget_date;s_widget_stamp=date_stamp(&s_widget_date);s_widget_phase_shown=s_widget_phase;s_motion_ms=ctx->now_ms;s_clock_minute=minute;s_date=s_widget_date;}else s_widget_stamp=-1;return true;
-    }
-    if(redraw==APP_REDRAW_AREA&&s_time_pending&&s_view==HOME_TIME) {
-        s_time_pending=false;bool repair=s_time_stamp<0;bool whole=repair||s_time_date.tm_min!=s_date.tm_min||s_time_date.tm_hour!=s_date.tm_hour;
-        ui_home_clock_style_t style=clock_style(app_settings_home_component());
-        EpdRect changes={0};
-        if(s_time_stamp!=date_stamp(&s_time_date)){render_time_value(ctx->fb,&s_time_date);changes=(EpdRect){72,840,540,98};}
-        if(whole||ui_home_clock_has_motion(style)){
-            EpdRect box=time_clock_bounds();bool skipped=style==UI_HOME_CLOCK_KEHAI&&(s_time_phase+600-s_time_phase_shown)%600>20;
-            EpdRect dirty=whole||skipped?box:ui_home_clock_motion_area(box,s_time_phase_shown,s_time_phase,style);
-            clock_draw_region(ctx->fb,box,&s_time_date,app_settings_main_fast_refresh(),style,dirty,s_time_phase);
-            changes=ui_rect_union(changes,dirty);
-        }
-        if(minute!=s_clock_minute){ui_fill_rect_fast((EpdRect){24,18,156,44},0xff,ctx->fb);ui_nav_clock_draw(ctx->fb);changes=ui_rect_union(changes,(EpdRect){24,18,156,44});}
-        // 秒级数字与圆点合在同一次短局刷，避免数字刷新打断圆周运动。
-        // Present second digits and the dot in one short partial update, avoiding a digit-induced pause in circular motion.
-        enum EpdDrawError result=ui_home_clock_has_motion(style)&&!repair?present_clock_motion(ctx,changes):present_clock_area(ctx,changes);
-        guard_draw_result(ctx->hl,result);
-        if(result==EPD_DRAW_SUCCESS){s_date=s_time_date;s_time_stamp=date_stamp(&s_date);s_time_phase_shown=s_time_phase;s_motion_ms=ctx->now_ms;s_clock_minute=minute;}else s_time_stamp=-1;
-        return true;
-    }
     if(redraw==APP_REDRAW_AREA&&s_clock_pending) {
         s_clock_pending=false;
         ui_fill_rect_fast((EpdRect){24,18,156,44},0xff,ctx->fb);ui_nav_clock_draw(ctx->fb);
-#if KIIKO_BOARD_METALIO47
-        if(display_pipeline_enabled()) {
-            EpdRect dirty={24,18,156,44};
-            if(s_view==HOME_ROOT&&app_settings_home_component()!=APP_HOME_FOLDER) {
-                date_now(&s_date);ui_home_clock_style_t style=clock_style(app_settings_home_component());
-                clock_draw_region(ctx->fb,(EpdRect){24,640,320,350},&s_date,app_settings_main_fast_refresh(),style,(EpdRect){24,640,320,326},s_widget_phase);
-                dirty=ui_rect_union(dirty,style==UI_HOME_CLOCK_PS1995?(EpdRect){78,684,198,198}:component_clock_graphics());
-            }
-            enum EpdDrawError result=present_clock_area(ctx,dirty);
-            guard_draw_result(ctx->hl,result);if(result==EPD_DRAW_SUCCESS)s_clock_minute=minute;return true;
-        }
-#endif
         enum EpdDrawError result=update_display_area_diff_with(ctx->hl,&E0470_WAVEFORM,MODE_GL16,(EpdRect){24,18,156,44});
-        if(result==EPD_DRAW_SUCCESS&&s_view==HOME_ROOT&&app_settings_home_component()!=APP_HOME_FOLDER) {
-            date_now(&s_date);ui_home_clock_style_t style=clock_style(app_settings_home_component());
-            clock_draw_region(ctx->fb,(EpdRect){24,640,320,350},&s_date,app_settings_main_fast_refresh(),style,(EpdRect){24,640,320,326},s_widget_phase);
-            result=present_clock_area(ctx,style==UI_HOME_CLOCK_PS1995?(EpdRect){78,684,198,198}:component_clock_graphics());
-        }
         guard_draw_result(ctx->hl,result);if(result==EPD_DRAW_SUCCESS)s_clock_minute=minute;return true;
     }
-    s_clock_pending=s_widget_pending=s_component_pending=false;render(ctx,ctx->fb);enum EpdDrawError result;
+    s_clock_pending=false;render(ctx,ctx->fb);enum EpdDrawError result;
     if(redraw==APP_REDRAW_AREA)result=update_display_area_diff_with(ctx->hl,
         s_press_pending?&E0470_FOLLOW_WAVEFORM:&E0470_WAVEFORM,s_press_pending?MODE_DU:MODE_GL16,s_area);
     else if(redraw==APP_REDRAW_FULL||s_home_force_full_once) {s_home_force_full_once=false;result=update_display_full(ctx->hl);}
     else result=update_display_fast_page(ctx->hl);
     guard_draw_result(ctx->hl,result);
-#if KIIKO_BOARD_METALIO47
-    if(s_view==HOME_COMPONENT)s_component_warm_after_ms=esp_timer_get_time()/1000+600;
-#endif
-    if(redraw!=APP_REDRAW_AREA&&result==EPD_DRAW_SUCCESS){s_clock_minute=minute;
-        if(s_view==HOME_TIME){s_time_stamp=date_stamp(&s_date);s_time_phase_shown=s_time_phase;}
-        if(visible_motion_clock()){s_widget_shown=s_date;s_widget_stamp=date_stamp(&s_date);s_widget_phase_shown=s_widget_phase;}
-        s_motion_ms=ctx->now_ms;
-    }
+    if(redraw!=APP_REDRAW_AREA&&result==EPD_DRAW_SUCCESS)s_clock_minute=minute;
     return true;
 }
 static void refresh_excerpt(void) {
@@ -898,19 +833,12 @@ static void refresh_excerpt(void) {
 static unsigned s_shelf_warm_next;static int64_t s_shelf_warm_after;
 static void on_enter(app_ctx_t *ctx) {
     app_book_home_shelf_warm_stop();s_shelf_warm_next=0;s_shelf_warm_after=ctx->now_ms+1200;
-    s_component_dirty=(EpdRect){0};
     s_cover_generation=book_cover_jobs_begin();
     // A newly resumed book must get its own featured-cover request even when the prior visit
     // already advanced the cursor past the first card.
     s_cover_next=0;s_cover_waiting=false;s_cover_retry_ms=0;
     const uint32_t progress_revision=book_progress_revision();
-    s_clock_base_attempted=false;clock_base_prepare();
-#if KIIKO_BOARD_METALIO47
-    // Complete previews include font-rendered numerals; discard after returning from font/settings pages.
-    ui_home_clock_preview_invalidate();
-#endif
-    s_widget_trail.valid=s_time_trail.valid=false;
-    (void)ctx;s_view=HOME_ROOT;s_clock_pending=s_time_pending=s_widget_pending=s_component_pending=false;s_press_pending=false;s_save_error=false;s_time_stamp=s_widget_stamp=-1;s_motion_ms=-100;
+    (void)ctx;s_view=HOME_ROOT;s_clock_pending=false;s_press_pending=false;s_save_error=false;
     s_home_force_full_once=app_settings_home_full_refresh();refresh_days();avatar_prepare_state();
     read_pico_sd_info_t sd={0};esp_err_t error=read_pico_sd_get_info(&sd);
     bool same=s_books_cache_valid&&error!=ESP_ERR_NOT_FINISHED&&s_cached_store_revision==book_store_revision()&&
@@ -928,9 +856,8 @@ static void on_enter(app_ctx_t *ctx) {
     rp_boot_mark("scan");
     s_cached_progress_revision=progress_revision;
     s_cover_next=0;
-    if(app_settings_home_component()==APP_HOME_FOLDER&&(!same||changed||!s_folder_key)){uint32_t key=folder_key();
-        if(key!=s_folder_key){free(s_folder);s_folder=NULL;s_folder_attempted=false;}}
     refresh_excerpt();
+    home_highlights_sync(false);
     rp_boot_mark("excerpt");
 }
 static void on_media_lost(app_ctx_t *ctx) {
@@ -939,50 +866,34 @@ static void on_media_lost(app_ctx_t *ctx) {
     metalio_cover_cache_clear();
 #else
 #endif
-    app_home_release_clock_cache();
     (void)ctx;clear_cover_cache(true);memset(&s_current,0,sizeof(s_current));memset(s_recent,0,sizeof(s_recent));
     s_books_cache_valid=false;s_excerpt[0]=0;s_avatar_ready=s_avatar_pending=false;
+    s_hl_count=0;s_hl_cursor=0;s_hl_text_page=0;s_hl_text_pages=0;s_hl_rev=UINT32_MAX;memset(&s_hl_item,0,sizeof(s_hl_item));
 }
 static void on_media_ready(app_ctx_t *ctx) {(void)ctx;s_books_cache_valid=false;s_scan_pending=true;avatar_prepare_state();}
 static app_redraw_t on_tick(app_ctx_t *ctx) {
-    clock_base_prepare();
     if(ctx->consumed||(ctx->touch&&ctx->touch->touched))return APP_REDRAW_NONE;
-    if(s_view==HOME_COMPONENT&&s_component_pending){s_area=s_component_dirty;return APP_REDRAW_AREA;}
-    bool folder_preview=s_view==HOME_COMPONENT&&s_component_browse==APP_HOME_FOLDER;
-    if(s_view==HOME_ROOT||folder_preview){
-    if(s_scan_pending) {
-        read_pico_sd_info_t info={0};if(read_pico_sd_get_info(&info)==ESP_ERR_NOT_FINISHED)return APP_REDRAW_NONE;
-        s_scan_pending=false;
-        if(info.mounted) {
-            s_cover_generation=book_cover_jobs_begin();
-            memset(&s_current,0,sizeof(s_current));memset(s_recent,0,sizeof(s_recent));s_cover_next=0;
-            scan_books();restore_cover_cache();remember_scan_state(&info);refresh_excerpt();avatar_prepare_state();s_folder_attempted=false;
-            free(s_folder);s_folder=NULL;return APP_REDRAW_PAGE;
-        }remember_scan_state(&info);
-    }
-    if(s_view==HOME_ROOT&&s_avatar_pending) {
-        ui_avatar_state_t state=ui_avatar_poll(s_avatar_path,60,s_avatar);
-        s_avatar_pending=state==UI_AVATAR_PENDING;
-        s_avatar_ready=state==UI_AVATAR_READY;
-        if(s_avatar_ready&&s_view==HOME_ROOT){s_area=(EpdRect){588,88,60,60};return APP_REDRAW_AREA;}
-    }
-        if(s_view==HOME_ROOT&&s_cover_next==0&&ctx->now_ms>=s_cover_retry_ms){
+    if(s_view==HOME_ROOT){
+        if(s_scan_pending) {
+            read_pico_sd_info_t info={0};if(read_pico_sd_get_info(&info)==ESP_ERR_NOT_FINISHED)return APP_REDRAW_NONE;
+            s_scan_pending=false;
+            if(info.mounted) {
+                s_cover_generation=book_cover_jobs_begin();
+                memset(&s_current,0,sizeof(s_current));memset(s_recent,0,sizeof(s_recent));s_cover_next=0;
+                scan_books();restore_cover_cache();remember_scan_state(&info);refresh_excerpt();avatar_prepare_state();
+                home_highlights_sync(false);
+                return APP_REDRAW_PAGE;
+            }remember_scan_state(&info);
+        }
+        if(s_avatar_pending) {
+            ui_avatar_state_t state=ui_avatar_poll(s_avatar_path,60,s_avatar);
+            s_avatar_pending=state==UI_AVATAR_PENDING;
+            s_avatar_ready=state==UI_AVATAR_READY;
+            if(s_avatar_ready){s_area=(EpdRect){588,88,60,60};return APP_REDRAW_AREA;}
+        }
+        if(s_cover_next==0&&ctx->now_ms>=s_cover_retry_ms){
             s_cover_next=1;home_book_t *b=featured();
             if(b->path[0]&&!b->cover){int slot=b==&s_current?0:(int)(b-s_recent)+1;if(load_cover(b,slot)){s_area=(EpdRect){60,278,176,240};return APP_REDRAW_AREA;}if(s_cover_waiting||s_cover_retry_ms)s_cover_next=0;}
-        }
-    }
-    if(s_view==HOME_COMPONENT&&s_component_pending){s_area=s_component_dirty;return APP_REDRAW_AREA;}
-    if(s_view==HOME_TIME){
-        struct tm date;if(!date_now(&date))return APP_REDRAW_NONE;
-        unsigned phase=clock_phase_now(&date);
-        if(date.tm_yday!=s_date.tm_yday||date.tm_year!=s_date.tm_year){refresh_days();return APP_REDRAW_PAGE;}
-        if(date_stamp(&date)!=s_time_stamp||(ui_home_clock_has_motion(clock_style(app_settings_home_component()))&&phase!=s_time_phase_shown&&clock_motion_due(ctx))){s_time_date=date;s_time_phase=phase;s_time_pending=true;return APP_REDRAW_AREA;}return APP_REDRAW_NONE;
-    }
-    if(visible_motion_clock()){
-        struct tm date;if(date_now(&date)){
-            unsigned phase=clock_phase_now(&date);
-            if(date.tm_yday!=s_date.tm_yday||date.tm_year!=s_date.tm_year){refresh_days();return APP_REDRAW_PAGE;}
-            if(clock_motion_due(ctx)&&(date_stamp(&date)!=s_widget_stamp||phase!=s_widget_phase_shown)){s_widget_date=date;s_widget_phase=phase;s_widget_pending=true;return APP_REDRAW_AREA;}
         }
     }
     if(ui_nav_clock_minute()!=s_clock_minute) {
@@ -991,34 +902,8 @@ static app_redraw_t on_tick(app_ctx_t *ctx) {
         if(valid)s_date=date;
         s_clock_pending=true;s_area=(EpdRect){24,18,156,44};return APP_REDRAW_AREA;
     }
-    // 只为正在预览的书夹准备封面；切到时钟即停止隐藏文件处理。
-    // Prepare covers only for the visible folder preview; switching to a clock stops hidden media work.
-    if(s_view==HOME_COMPONENT&&!folder_preview){
-#if KIIKO_BOARD_METALIO47
-        component_prepare_neighbor(ctx);
-#endif
-        return APP_REDRAW_NONE;
-    }
     if(s_view==HOME_GOAL)return APP_REDRAW_NONE;
     home_book_t *books[3];unsigned n=folder_books(books);
-    if(s_cover_next<n+1) {
-        unsigned i=s_cover_next++;home_book_t *b=i?books[i-1]:featured();
-        if(b->path[0]&&!b->cover) {
-            int slot=b==&s_current?0:(int)(b-s_recent)+1;
-            if(load_cover(b,slot)&&!i&&s_view==HOME_ROOT){s_area=(EpdRect){60,278,176,240};return APP_REDRAW_AREA;}
-            if(s_cover_waiting)--s_cover_next;
-        }
-        return APP_REDRAW_NONE;
-    }
-    bool needs_folder=(s_view==HOME_ROOT&&app_settings_home_component()==APP_HOME_FOLDER)||(s_view==HOME_COMPONENT&&s_component_browse==APP_HOME_FOLDER);
-    if(needs_folder&&!s_folder&&!s_folder_attempted) {
-        if(prepare_folder()){
-            if(folder_preview){s_component_pending=true;s_area=s_component_dirty=(EpdRect){36,260,612,812};}
-            else s_area=(EpdRect){24,604,320,350};
-            return APP_REDRAW_AREA;
-        }
-        s_folder_attempted=true;
-    }
     if(s_view==HOME_ROOT&&!s_scan_pending&&!s_cover_waiting&&ctx->now_ms>=s_shelf_warm_after&&
        !ctx->consumed&&!ctx->request_app&&!ctx->request_menu&&!ctx->request_return&&!(ctx->touch&&ctx->touch->touched)&&s_shelf_warm_next<n+1){
         home_book_t *warm=s_shelf_warm_next?books[s_shelf_warm_next-1]:featured();
@@ -1030,13 +915,12 @@ static bool hit(EpdRect r,int x,int y) {return x>=r.x&&x<r.x+r.width&&y>=r.y&&y<
 static EpdRect control(int x,int y) {
     if(s_view==HOME_ROOT) {
         if(featured()->path[0] && hit(continue_card_hit_rect(),x,y))return continue_card_rect();
+        if(hit(hl_mode_rect(),x,y))return hl_mode_rect();
+        if(s_hl_count>1&&hit(hl_prev_rect(),x,y))return hl_prev_rect();
+        if(s_hl_count>1&&hit(hl_next_rect(),x,y))return hl_next_rect();
+        if(s_hl_count>0&&hit(hl_source_rect(),x,y))return hl_source_rect();
         if(hit((EpdRect){510,88,60,60},x,y))return(EpdRect){510,88,60,60};
     }else if(hit((EpdRect){36,78,60,60},x,y))return(EpdRect){0}; // 共享圆圈反馈负责题头返回，避免再叠错位框。/ Shared circle feedback owns header backs; do not add a shifted frame.
-    if(s_view==HOME_COMPONENT){
-        if(hit((EpdRect){36,472,64,64},x,y))return(EpdRect){36,472,64,64};
-        if(hit((EpdRect){584,472,64,64},x,y))return(EpdRect){584,472,64,64};
-    }
-    if((s_view==HOME_COMPONENT||s_view==HOME_TIME)&&hit((EpdRect){36,996,612,76},x,y))return(EpdRect){36,996,612,76};
     if(s_view==HOME_GOAL) {
         if(hit((EpdRect){56,834,86,86},x,y))return(EpdRect){56,834,86,86};
         if(hit((EpdRect){542,834,86,86},x,y))return(EpdRect){542,834,86,86};
@@ -1047,12 +931,6 @@ static EpdRect control(int x,int y) {
 static app_redraw_t on_gesture(app_ctx_t *ctx,const ui_gesture_event_t *ev) {
     if(ev->type==UI_GESTURE_PRESS) {
         s_pressed=control(ev->x0,ev->y0);
-#if KIIKO_BOARD_METALIO47
-        s_component_warm_after_ms=ctx->now_ms+600;
-        // 箭头不先推屏，松手后的新样式承担本次反馈，避免连续两次扫描。
-        // Let the released arrow's new style provide feedback in one output, without a preceding press scan.
-        if(s_view==HOME_COMPONENT&&s_pressed.width==64){s_press_pending=false;return APP_REDRAW_NONE;}
-#endif
         s_press_pending=s_pressed.width>0;
         if(s_press_pending){s_area=control_feedback_area(s_pressed);return APP_REDRAW_AREA;}
         return APP_REDRAW_NONE;
@@ -1060,48 +938,10 @@ static app_redraw_t on_gesture(app_ctx_t *ctx,const ui_gesture_event_t *ev) {
     bool restore=s_press_pending;
     if(ev->type==UI_GESTURE_MOVE) {if(s_press_pending&&!hit(continue_card_pressed()?continue_card_hit_rect():s_pressed,ev->x,ev->y)){s_press_pending=false;s_area=control_feedback_area(s_pressed);return APP_REDRAW_AREA;}return APP_REDRAW_NONE;}
     s_press_pending=false;
-#if KIIKO_BOARD_METALIO47
-    s_component_warm_after_ms=ctx->now_ms+600;
-#endif
-    if(ev->type==UI_GESTURE_LONG_PRESS&&s_view==HOME_ROOT&&hit((EpdRect){24,640,320,365},ev->x0,ev->y0)) {
-        s_component_browse=app_settings_home_component();s_view=HOME_COMPONENT;s_save_error=false;return APP_REDRAW_PAGE;
-    }
-    if(s_view==HOME_COMPONENT&&ev->y0>=250&&ev->y0<970){
-        int direction=ev->type==UI_GESTURE_SWIPE_L?1:ev->type==UI_GESTURE_SWIPE_R?-1:0;
-        if(ev->type==UI_GESTURE_TAP&&hit((EpdRect){36,472,64,64},ev->x0,ev->y0))direction=-1;
-        if(ev->type==UI_GESTURE_TAP&&hit((EpdRect){584,472,64,64},ev->x0,ev->y0))direction=1;
-        if(direction){
-            unsigned index=component_index(s_component_browse);
-#if KIIKO_BOARD_METALIO47
-            bool was_current=s_component_browse==app_settings_home_component(),had_error=s_save_error;
-#endif
-            s_component_browse=s_components[(index+HOME_COMPONENT_OPTIONS+direction)%HOME_COMPONENT_OPTIONS];
-            s_save_error=false;s_widget_pending=false;
-#if KIIKO_BOARD_METALIO47
-            // 只有“使用此样式/返回首页”改变或清理保存错误时才包含底部按钮。
-            // Include the apply button only when its label changes or a save error must be cleared.
-            bool controls=had_error||was_current!=(s_component_browse==app_settings_home_component());
-            EpdRect next={36,260,612,controls?812:716};
-#else
-            EpdRect next={36,260,612,812};
-#endif
-            s_area=s_component_dirty=s_component_pending?ui_rect_union(s_component_dirty,next):next;
-            s_component_pending=true;
-            return APP_REDRAW_AREA;
-        }
-    }
     if(ev->type!=UI_GESTURE_TAP) {if(restore){s_area=control_feedback_area(s_pressed);return APP_REDRAW_AREA;}return APP_REDRAW_NONE;}
     int x=ev->x0,y=ev->y0;
     if(s_view!=HOME_ROOT&&hit((EpdRect){36,78,60,60},x,y)) {s_view=HOME_ROOT;s_save_error=false;return APP_REDRAW_PAGE;}
-    if(s_view==HOME_COMPONENT) {
-        if(hit((EpdRect){36,996,612,76},x,y)) {
-            s_save_error=s_component_browse!=app_settings_home_component()&&app_settings_set_home_component(s_component_browse)!=ESP_OK;
-            if(!s_save_error) s_view=HOME_ROOT;
-            return APP_REDRAW_PAGE;
-        }
-    }else if(s_view==HOME_TIME){
-        if(hit((EpdRect){36,996,612,76},x,y)){s_view=HOME_COMPONENT;s_component_browse=app_settings_home_component();s_save_error=false;return APP_REDRAW_PAGE;}
-    }else if(s_view==HOME_GOAL) {
+    if(s_view==HOME_GOAL) {
         uint8_t old=s_goal_draft;
         if(hit((EpdRect){56,834,86,86},x,y)&&s_goal_draft>5)s_goal_draft-=5;
         else if(hit((EpdRect){542,834,86,86},x,y)&&s_goal_draft<180)s_goal_draft+=5;
@@ -1112,18 +952,48 @@ static app_redraw_t on_gesture(app_ctx_t *ctx,const ui_gesture_event_t *ev) {
         if(old!=s_goal_draft){s_area=(EpdRect){36,198,612,830};return APP_REDRAW_AREA;}
     }else {
         int tab=ui_nav_hit(x,y);if(tab>=0){ui_nav_request(ctx,tab);return APP_REDRAW_NONE;}
-        if(hit((EpdRect){24,640,320,365},x,y)){
-            if(app_settings_home_component()==APP_HOME_FOLDER){ui_nav_request(ctx,1);return APP_REDRAW_NONE;}
-            s_time_trail.valid=false;s_view=HOME_TIME;s_time_pending=false;s_time_stamp=-1;refresh_days();return APP_REDRAW_PAGE;
+        if(hit(hl_mode_rect(),x,y)) {
+            uint32_t keep_id=s_hl_count?s_hl_item.id:0;
+            s_hl_random=!s_hl_random;
+            (void)book_highlights_set_home_random(s_hl_random);
+            home_highlights_rebuild_order(keep_id);
+            home_highlights_load_current();
+            s_area=highlight_card_rect();
+            return APP_REDRAW_AREA;
         }
-        if(hit((EpdRect){354,640,294,365},x,y)||hit((EpdRect){510,88,60,60},x,y)) {
+        if(s_hl_count>0&&hit(hl_source_rect(),x,y)) {
+            if(s_hl_item.path[0]&&app_book_request_open_at(s_hl_item.path,s_hl_item.chapter,s_hl_item.byte_start,true)) {
+#if KIIKO_BOARD_METALIO47
+                (void)metalio_haptic_click();
+#endif
+                ui_nav_request(ctx,1);return APP_REDRAW_NONE;
+            }
+        }
+        if(s_hl_count>1&&hit(hl_prev_rect(),x,y)) {
+#if KIIKO_BOARD_METALIO47
+            (void)metalio_haptic_click();
+#endif
+            home_highlights_step(-1);s_area=highlight_card_rect();return APP_REDRAW_AREA;
+        }
+        if(s_hl_count>1&&hit(hl_next_rect(),x,y)) {
+#if KIIKO_BOARD_METALIO47
+            (void)metalio_haptic_click();
+#endif
+            home_highlights_step(1);s_area=highlight_card_rect();return APP_REDRAW_AREA;
+        }
+        if(s_hl_count>0&&s_hl_text_pages>1&&hit(hl_body_rect(),x,y)) {
+#if KIIKO_BOARD_METALIO47
+            (void)metalio_haptic_click();
+#endif
+            s_hl_text_page=(s_hl_text_page+1)%s_hl_text_pages;
+            s_area=highlight_card_rect();
+            return APP_REDRAW_AREA;
+        }
+        if(hit((EpdRect){510,88,60,60},x,y)) {
             refresh_days();s_goal_draft=app_settings_home_goal_minutes();s_view=HOME_GOAL;s_save_error=false;return APP_REDRAW_PAGE;
         }
         if(hit(continue_card_hit_rect(),x,y)) {
             home_book_t *b=featured();
-#if KIIKO_BOARD_METALIO47
-            if(b->path[0] && app_weread_confirm_open(ctx,b->path,true)) return APP_REDRAW_NONE;
-#endif
             if(b->path[0] && app_book_request_open_from_home(b->path)){
 #if KIIKO_BOARD_METALIO47
                 (void)metalio_haptic_click();

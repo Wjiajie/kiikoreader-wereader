@@ -25,6 +25,11 @@
 #include "tinyusb_default_config.h"
 #include "tinyusb_msc.h"
 #include "ttf_font.h"
+#ifdef ESP_PLATFORM
+#include "soc/usb_dwc_struct.h"
+#include "soc/cnnt_sys_struct.h"
+#include "soc/hp_sys_clkrst_struct.h"
+#endif
 
 static const char *TAG = "usb_storage";
 static sdmmc_card_t *s_card;
@@ -36,6 +41,47 @@ static bool s_cleanup_pending;
 enum { USB_RUNNING, USB_DRAINING, USB_PARKED };
 static atomic_int s_usb_stop_state;
 static atomic_bool s_usb_park_queued;
+
+#ifdef ESP_PLATFORM
+static bool s_bvalid_forced;
+static atomic_bool s_hs_fallback_running;
+static atomic_bool s_hs_fallback_cancel;
+
+static bool usb_otghs_regs_accessible(void) {
+    return HP_SYS_CLKRST.usb_otghs_ctrl0.reg_usb_otghs_apb_clk_en &&
+           HP_SYS_CLKRST.usb_otghs_ctrl0.reg_usb_otghs_sys_clk_en &&
+           !CNNT_SYS_REG.sys_usb_otg20_ctrl.sys_usb_otg20_ahb_rst_en &&
+           !CNNT_SYS_REG.sys_usb_otg20_ctrl.sys_usb_otg20_apb_rst_en;
+}
+
+static bool fallback_wait_ms(int ms, bool stop_on_mount) {
+    for (int elapsed = 0; elapsed < ms; elapsed += 20) {
+        if (atomic_load(&s_hs_fallback_cancel)) return false;
+        if (stop_on_mount && tud_mounted()) return true;
+        int step = ms - elapsed;
+        if (step > 20) step = 20;
+        vTaskDelay(pdMS_TO_TICKS(step));
+    }
+    return !atomic_load(&s_hs_fallback_cancel);
+}
+
+static void usb_hs_fallback_task(void *arg) {
+    (void)arg;
+    if (!fallback_wait_ms(2500, true)) goto out;
+    if (!tud_mounted() && !atomic_load(&s_hs_fallback_cancel) && usb_otghs_regs_accessible()) {
+        tud_disconnect();
+        if (!fallback_wait_ms(350, false)) goto out;
+        if (!atomic_load(&s_hs_fallback_cancel) && usb_otghs_regs_accessible()) {
+            USB_OTGHS.dcfg_reg.devspd = 1; // DCFG_SPEED_FULL_30_60MHZ: UTMI 全速 12Mbps 回退。
+            tud_connect();
+            ESP_LOGI(TAG, "USB MSC fallback to Full-Speed");
+        }
+    }
+out:
+    atomic_store(&s_hs_fallback_running, false);
+    vTaskDelete(NULL);
+}
+#endif
 
 // 在USB任务内确认已接纳的事件全部退出，再停车；不强删持有SD锁的任务。
 // Acknowledge accepted events on the USB task before parking; never kill a task holding SD locks.
@@ -108,6 +154,9 @@ esp_err_t usb_storage_start(void) {
     if (read_pico_sd_get_info(&info) != ESP_OK || !info.mounted) return ESP_ERR_INVALID_STATE;
     // 字体文件在 SD 上，先关闭句柄再卸载。/ Close the SD-backed font before unmounting.
     if (!ttf_font_is_builtin()) ttf_font_open_builtin();
+#ifdef ESP_PLATFORM
+    s_bvalid_forced = false;
+#endif
     esp_err_t err = read_pico_sd_usb_acquire(&s_card);
     if (err != ESP_OK) {
         read_pico_sd_info_t retained={0};
@@ -131,10 +180,33 @@ esp_err_t usb_storage_start(void) {
     tinyusb_config_t usb = TINYUSB_DEFAULT_CONFIG();
     err = release_serial_phy();
     if (err != ESP_OK) goto fail;
+    // 给主机留出明确的 500ms 断开窗口再接入高速 UTMI，与 metalio_usb.c 保持一致。
+    vTaskDelay(pdMS_TO_TICKS(500));
     err = tinyusb_driver_install(&usb);
     if (err != ESP_OK) goto fail;
     s_usb_ready = true;
+#ifdef ESP_PLATFORM
+    if (usb_otghs_regs_accessible() && !USB_OTGHS.gotgctl_reg.bsesvld) {
+        vTaskDelay(pdMS_TO_TICKS(30));
+        if (!USB_OTGHS.gotgctl_reg.bsesvld) {
+            s_bvalid_forced = true;
+            USB_OTGHS.gotgctl_reg.bvalidoven = 1;
+            USB_OTGHS.gotgctl_reg.bvalidovval = 1;
+            tud_disconnect();
+            vTaskDelay(pdMS_TO_TICKS(50));
+            tud_connect();
+        }
+    }
+#endif
     s_active = true;
+#ifdef ESP_PLATFORM
+    atomic_store(&s_hs_fallback_cancel, false);
+    if (!atomic_exchange(&s_hs_fallback_running, true)) {
+        if (xTaskCreate(usb_hs_fallback_task, "usb_hsfb", 3072, NULL, 2, NULL) != pdPASS) {
+            atomic_store(&s_hs_fallback_running, false);
+        }
+    }
+#endif
     ESP_LOGI(TAG, "TF card exposed as USB MSC");
     return ESP_OK;
 fail:
@@ -156,6 +228,17 @@ esp_err_t usb_storage_stop(void) {
     // 先排空并拆USB任务，再删除MSC对象；失败保留卡、对象与清理状态供重试。
     // Drain and remove the USB task before MSC objects; retain card/handles on failure for retry.
     if (s_usb_ready) {
+#ifdef ESP_PLATFORM
+        atomic_store(&s_hs_fallback_cancel, true);
+        for (int waited = 0; waited < 500 && atomic_load(&s_hs_fallback_running); waited += 10) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (s_bvalid_forced && usb_otghs_regs_accessible()) {
+            USB_OTGHS.gotgctl_reg.bvalidovval = 0;
+            USB_OTGHS.gotgctl_reg.bvalidoven = 0;
+            s_bvalid_forced = false;
+        }
+#endif
         err = quiesce_usb_task();
         if (err != ESP_OK) return err;
         err = tinyusb_driver_uninstall();
@@ -163,6 +246,7 @@ esp_err_t usb_storage_stop(void) {
         s_usb_ready = false;
         atomic_store(&s_usb_stop_state, USB_RUNNING);
         atomic_store(&s_usb_park_queued, false);
+        vTaskDelay(pdMS_TO_TICKS(200));
     }
     for (int attempt = 0; s_storage && attempt < 20; ++attempt) {
         err = tinyusb_msc_delete_storage(s_storage);

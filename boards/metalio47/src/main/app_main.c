@@ -25,7 +25,6 @@ extern const app_desc_t app_onboarding;
 #include "lock_pin.h"
 #include "ttf_font.h"
 #include "book_store.h"
-#include "weread.h"
 #include "esp_system.h"
 #include "read_pico_sd.h"
 #include "freertos/FreeRTOS.h"
@@ -267,7 +266,6 @@ void app_main(void) {
         first = &app_transfer;
     }
 #endif
-    wr_init();
     app_loop_run(&(app_loop_config_t){
         .hl = &hl,
         .fb = framebuffer,

@@ -100,9 +100,6 @@
 #include "ui_click_feedback.h"
 #include "usb_storage.h"
 #if KIIKO_BOARD_METALIO47
-#include "book/weread.h"
-#endif
-#if KIIKO_BOARD_METALIO47
 #include "metalio_hw.h"
 #include "ui_ai_menu.h"
 #include "book/book_source.h"
@@ -124,9 +121,6 @@
 static int64_t s_lock_ignore_until_ms;
 extern const app_desc_t app_transfer;
 extern const app_desc_t app_book;
-#if KIIKO_BOARD_METALIO47
-extern const app_desc_t app_weread;
-#endif
 
 static const app_desc_t* s_presented_main;
 static ui_quick_menu_t s_quick;
@@ -689,9 +683,6 @@ static app_redraw_t main_key_action(app_ctx_t *ctx,const app_desc_t *current,int
     app_redraw_t redraw=APP_REDRAW_NONE;
     if(current->on_main_key && current->on_main_key(ctx,key,&redraw))return redraw;
     int tab=app_index_of(current);
-#if KIIKO_BOARD_METALIO47
-    if(current==&app_weread && wr_busy())return APP_REDRAW_NONE;
-#endif
     if(tab>=0 && tab<UI_TAB_COUNT && (key==UI_KEY_1||key==UI_KEY_3))
         ui_nav_request(ctx,(tab+(key==UI_KEY_1?UI_TAB_COUNT-1:1))%UI_TAB_COUNT);
     return APP_REDRAW_NONE;
@@ -966,21 +957,12 @@ static bool poll_media(app_ctx_t* ctx, const app_desc_t* current,
 // Save the current page first, then settle a clock-free static frame so shutdown never leaves a misleading frozen time.
 // 锁屏前先由页面保存进度，再持久化一次恢复上下文；不在翻页或点击时写入。
 // Flush page progress before persisting one lock checkpoint; never write it on page turns or taps.
-static bool lock_after_worker;
 static bool prepare_lock(app_ctx_t *ctx, const app_desc_t *current, bool feedback) {
 #if KIIKO_BOARD_METALIO47
     const int64_t started_at = esp_timer_get_time();
 #endif
     if (feedback) app_lock_feedback(ctx->hl);
     if (current->on_before_lock) current->on_before_lock(ctx);
-#if KIIKO_BOARD_METALIO47
-    // Keep servicing STA and the UI until the worker has closed its SD streams.
-    if (current == &app_weread && wr_busy()) {
-        lock_after_worker = true;
-        return false;
-    }
-#endif
-    lock_after_worker = false;
     int tab = app_index_of(current);
     pico_resume_t resume = {.tab = tab >= 0 && tab < 4 ? (uint8_t)tab : 0};
     bool fullscreen = false;
@@ -998,7 +980,7 @@ static bool prepare_lock(app_ctx_t *ctx, const app_desc_t *current, bool feedbac
     return true;
 }
 static void run_power_action(app_ctx_t *ctx, const app_desc_t *current, bool restart) {
-    if (!prepare_lock(ctx, current, false)) { lock_after_worker = false; return; }
+    if (!prepare_lock(ctx, current, false)) return;
     ui_power_final_draw(ctx->fb, restart);
     guard_draw_result(ctx->hl, update_display_full(ctx->hl));
     app_lock_wait_key_idle(800);
@@ -1151,9 +1133,6 @@ void app_loop_run(const app_loop_config_t* config) {
         if (ctx.now_ms - last_network_poll_ms >= 500) {
             last_network_poll_ms = ctx.now_ms;
             read_pico_transfer_service_poll();
-#if KIIKO_BOARD_METALIO47
-            wr_network_tick();
-#endif
             app_time_service_poll(!touch.touched &&
                 (ctx.now_ms-last_input_ms>=10000||(current->setup_flow&&app_time_service_online_sync_pending())) &&
 #if KIIKO_BOARD_METALIO47
@@ -1450,14 +1429,7 @@ void app_loop_run(const app_loop_config_t* config) {
             !quick_input_owned && !menu_open && !usb_storage_active() &&
             navigation_input_ready(&ctx, current)) {
             const int tab = ui_nav_hit(touch.x, touch.y);
-#if KIIKO_BOARD_METALIO47
-            /* Hard-block leaving WeRead while a cache/sync worker is still busy. */
-            const bool weread_nav_blocked = current == &app_weread && wr_busy() &&
-                tab >= 0 && tab != app_index_of(current);
-#else
-            const bool weread_nav_blocked = false;
-#endif
-            if (tab >= 0 && !weread_nav_blocked) {
+            if (tab >= 0) {
                 held_key = -1;
                 cancel_gesture(&ctx, current, &gesture);
                 ctx.consumed = true;
@@ -1475,9 +1447,6 @@ void app_loop_run(const app_loop_config_t* config) {
                 ui_click_feedback_nav_request(tab);
                 if(ui_click_feedback_nav_tick(ctx.fb,esp_timer_get_time()/1000,&click_area))
                     click_present(&ctx,current,click_area);
-            } else if (weread_nav_blocked) {
-                ctx.consumed = true;
-                ESP_LOGW(TAG, "ignore nav tab=%d while WeRead job busy", tab);
             }
         }
         if (err == ESP_OK && pressed && touch.count == 1 && !nav_press_owned && !power_input_owned &&
@@ -1799,12 +1768,8 @@ void app_loop_run(const app_loop_config_t* config) {
         if (ble_input != last_ble_input) { last_ble_input = ble_input; last_input_ms = ctx.now_ms; }
         unsigned requested_idle = app_settings_auto_lock_minutes();
 #if KIIKO_BOARD_METALIO47
-        /* WeRead cache/sync holds the radio but not a transfer session, so wifi_busy
-         * alone does not cover it — without this gate auto-lock cancels mid-cache. */
-        const bool weread_busy = wr_busy();
-        if (current != &app_weread || ctx.request_app || ctx.request_return) lock_after_worker = false;
         bool idle_blocked = app_sd_recovery_busy() || usb_storage_active() || app_download_active() || wifi_busy ||
-            weread_busy || current == &app_transfer ||
+            current == &app_transfer ||
 #else
         bool idle_blocked = usb_storage_active() || wifi_busy || current == &app_transfer ||
 #endif
@@ -1817,7 +1782,7 @@ void app_loop_run(const app_loop_config_t* config) {
         bool remote_lock=remote_standby && !menu_open && !s_quick.open && !quick_input_owned && !ai_overlay_open() &&
             current==&app_book && app_book_reader_body_visible();
         if (!idle_blocked && ctx.now_ms >= s_lock_ignore_until_ms &&
-            (lock_after_worker || remote_lock || auto_lock_due(ctx.now_ms, last_input_ms, idle_minutes))) {
+            (remote_lock || auto_lock_due(ctx.now_ms, last_input_ms, idle_minutes))) {
 #if KIIKO_BOARD_METALIO47
             // 不因配置层常亮阻止自动锁屏；透明锁屏须先恢复真实底页，避免缓存玻璃面板。
             // A chooser never disables idle lock; restore the physical underlay before transparent lock artwork can cache it.
