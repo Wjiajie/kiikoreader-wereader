@@ -101,16 +101,16 @@
 #define KIIKO_BOARD_CACHE_BLOCK_RESERVE_KB 1024
 /// Bigger TTF cache than the Pico: 16 MB PSRAM leaves room for a 1 MiB working set.
 /// 字体缓存比 Pico 大：16MB PSRAM 容得下 1MiB 工作集。
-#define KIIKO_BOARD_TTF_CACHE_LIMIT_KB 1024
+#define KIIKO_BOARD_TTF_CACHE_LIMIT_KB 2048
 #define KIIKO_BOARD_TTF_CACHE_MID_KB 768
 #define KIIKO_BOARD_TTF_CACHE_PRESSURE_KB 320
-/// Four page-cache slots instead of two, so the reader can pre-render both neighbours.
-/// 页缓存四槽而不是两槽，阅读页可以同时预渲染前后页。
-#define KIIKO_BOARD_PAGE_CACHE_SLOTS 4
+/// Six page-cache slots so the reader can pre-render neighbours in both directions.
+/// 页缓存六槽，阅读页可在前后双向预渲染多页。
+#define KIIKO_BOARD_PAGE_CACHE_SLOTS 6
 #define KIIKO_BOARD_PAGE_CACHE_MAX_KB 1024
 /// ZIP prefetch on the S31 only; it needs the PSRAM headroom.
 /// 只有 S31 开 ZIP 预取，它有余量。
-#define KIIKO_BOARD_ZIP_PREFETCH_KB 512
+#define KIIKO_BOARD_ZIP_PREFETCH_KB 768
 
 /* ---- 书库 NVS 命名空间 / Shelf NVS namespaces ---- */
 /// Kept byte-identical to the standalone test31-test36 firmware; renaming would clear the

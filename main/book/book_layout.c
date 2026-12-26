@@ -867,7 +867,7 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
         // 每个字都按自己那一段的字体量宽：行宽、字距和对齐算法一个字没改。
         // Every glyph is measured in its own span's face; width, tracking and alignment math
         // are untouched.
-        slot_select_for(end);
+        if (s_runs) slot_select_for(end);
         int glyph_advance = ttf_text_width_px(*px, glyph);
         int64_t candidate = width + glyph_advance +
                             (end > visible_off && !*heading ? s_tracking_px : 0);
@@ -1273,6 +1273,7 @@ static int vertical_offset_y(int base_y, int px, int extra, size_t target_off) {
 
 static void draw_vertical_spans(uint8_t* fb, EpdRect rect, int cell, int y, int px,
                                 int extra, bool selection_bg) {
+    if (!s_highlight_count && s_sel_end <= s_sel_start) return;
     if (s_line_source_end <= s_line_source_off || !s_line[0]) return;
     const int bottom_lim = rect.y + rect.height;
     const int line_x = cell + px + 2 < rect.x + rect.width - 3 ? cell + px + 2 : rect.x + rect.width - 3;
@@ -1516,6 +1517,7 @@ static int line_offset_x(int x, int line_px, int line_width, int line_extent,
 static void draw_line_spans(uint8_t* fb, EpdRect rect, int used_y, int x, int line_px,
                             int line_width, int line_extent, bool fitted, bool heading,
                             bool selection_bg) {
+    if (!s_highlight_count && s_sel_end <= s_sel_start) return;
     if (s_line_source_end <= s_line_source_off || !s_line[0]) return;
     if (selection_bg) {
         if (s_sel_end > s_sel_start && s_sel_start < s_line_source_end && s_sel_end > s_line_source_off) {

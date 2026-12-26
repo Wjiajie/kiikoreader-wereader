@@ -5065,16 +5065,17 @@ static void draw_reader_cached(uint8_t *fb,size_t page) {
     else draw_reader(fb,page);
     if(eligible&&!cached&&s_reader_panel==READER_PANEL_NONE)
         (void)reader_page_cache_store(page,book_layout_generation(),fb,fb_bytes(),page);
-    ESP_LOGI(TAG,"reader UI cached=%d panel=%d",cached!=NULL,s_reader_panel);
+    ESP_LOGD(TAG,"reader UI cached=%d panel=%d",cached!=NULL,s_reader_panel);
 }
 #endif
 // 预绘只在同步推屏期间借用字体；结束前逐行停止并交还，输入回调不等待整页预绘。
 // Prefetch borrows fonts only during synchronous output; stop between rows before returning, never joining a whole page for input.
 #if KIIKO_BOARD_METALIO47
+#define BOOK_PREP_IDLE_US 6000
 #else
 #define BOOK_PREP_RESERVE (1024u * 1024u)
-#endif
 #define BOOK_PREP_IDLE_US 4000
+#endif
 static int reader_prefetch_step(void) {
     if(!s_next_fb||s_prep_page<0)return -1;
     if(!s_prep_cursor.generation)memset(s_next_fb,0xff,fb_bytes());
@@ -5089,17 +5090,30 @@ static int reader_prefetch_step(void) {
     return result;
 }
 #if KIIKO_BOARD_METALIO47
-// 一张已绘当前页 + 上一页 + 后两页，字库只在现有绘制锁下借用。
-// Cache current/previous/two future pages; borrow faces only under the existing draw lock.
+// 双向邻页预渲染（结合 6 槽页缓存），字库只在现有绘制锁下借用。
+// Prefetch neighbouring pages in both directions across 6 cache slots; borrow faces under the existing draw lock.
 static bool reader_prefetch_target(void) {
     if(s_view!=READING||!s_text||s_toolbar||s_clear_confirm||s_reader_panel!=READER_PANEL_NONE||
        app_settings_book_background_path()[0]||book_layout_page_image_count(s_page))return false;
     size_t total=book_layout_page_count();uint32_t generation=book_layout_generation();
-    size_t targets[3]={s_page+1,s_page+2,s_page?s_page-1:SIZE_MAX};
+    size_t targets[5];
+    if(s_turn_direction<0){
+        targets[0]=s_page?s_page-1:SIZE_MAX;
+        targets[1]=s_page>1?s_page-2:SIZE_MAX;
+        targets[2]=s_page+1;
+        targets[3]=s_page>2?s_page-3:SIZE_MAX;
+        targets[4]=s_page+2;
+    }else{
+        targets[0]=s_page+1;
+        targets[1]=s_page+2;
+        targets[2]=s_page?s_page-1:SIZE_MAX;
+        targets[3]=s_page+3;
+        targets[4]=s_page>1?s_page-2:SIZE_MAX;
+    }
     int target=-1;
     if(s_prep_cursor.started&&s_prep_cursor.generation==generation&&s_next_page!=s_prep_page)
-        for(unsigned i=0;i<3;++i)if(targets[i]<total&&targets[i]==(size_t)s_prep_page)target=s_prep_page;
-    for(unsigned i=0;target<0&&i<3;++i) {
+        for(unsigned i=0;i<5;++i)if(targets[i]<total&&targets[i]==(size_t)s_prep_page)target=s_prep_page;
+    for(unsigned i=0;target<0&&i<5;++i) {
         size_t page=targets[i];
         if(page<total&&!book_layout_page_image_count(page)&&
            !reader_page_cache_find(page,generation,fb_bytes()))target=(int)page;
@@ -5176,7 +5190,7 @@ static void reader_prefetch_idle(app_ctx_t *ctx) {
     lock_draw();
     if(reader_prefetch_target()) {
         const int64_t deadline=esp_timer_get_time()+BOOK_PREP_IDLE_US;
-        for(unsigned row=0;row<8;++row)
+        for(unsigned row=0;row<12;++row)
             if(reader_prefetch_step()!=0||esp_timer_get_time()>=deadline)break;
 #else
     if(s_view!=READING||!s_text||s_toolbar||s_clear_confirm||s_reader_panel!=READER_PANEL_NONE||
@@ -5702,8 +5716,9 @@ static bool present_book_frame(app_ctx_t* ctx, app_redraw_t redraw) {
         ++s_du_count;
         s_du_ms = esp_timer_get_time() / 1000;
     } else s_du_count = 0;
-    ESP_LOGI(TAG, "present draw=%lld display=%lld join=%lld ms", (drawn - start) / 1000,
+    ESP_LOGD(TAG, "present draw=%lld display=%lld join=%lld ms", (drawn - start) / 1000,
              (displayed - drawn) / 1000, (esp_timer_get_time() - displayed) / 1000);
+    (void)start; (void)drawn; (void)displayed;
     guard_draw_result(ctx->hl, err);
     if ((s_view==SHELF || s_view==MANAGE || s_view==BULK) && err==EPD_DRAW_SUCCESS) {
         const bool whole_page = redraw == APP_REDRAW_PAGE || redraw == APP_REDRAW_FULL;
@@ -5794,7 +5809,8 @@ static app_redraw_t paint_reading(app_ctx_t* ctx, enum EpdDrawMode mode) {
 #else
 #endif
     unlock_draw();
-    ESP_LOGI(TAG, "paint cached=%d ms=%lld", cached, (esp_timer_get_time() - started) / 1000);
+    ESP_LOGD(TAG, "paint cached=%d ms=%lld", cached, (esp_timer_get_time() - started) / 1000);
+    (void)started;
     s_area = reader_area();
     s_reader_footer_pending = false; // 正文提交成功后安排独立空闲局刷。/ Queue independent idle metadata after a successful body scan.
     s_mode = mode;
@@ -6286,14 +6302,18 @@ static bool open_book_impl(app_ctx_t* ctx, const char* path) {
 #endif
     s_next_fb = NULL;
     unlock_draw();
-    if (network.network_ready) ttf_font_cache_clear();
-    // 开书前把字形缓存全还回去并量一下能腾多少：书内字体要的正是这块 PSRAM，而系统字体
-    // 的缓存是里面最容易回收的。字体本身保持装载，翻页时按需重新缓存。
-    // Hand every glyph cache back before opening and measure what that was worth: embedded
-    // faces need exactly this PSRAM, and the system face's cache is the easiest part to
-    // reclaim. The faces stay loaded and re-cache on demand.
     size_t psram_before = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#if KIIKO_BOARD_METALIO47
+    size_t reclaimed = 0;
+    if (network.network_ready ||
+        heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) < 4u * 1024u * 1024u) {
+        reclaimed = ttf_font_cache_clear_all();
+    }
+    (void)psram_before; (void)reclaimed;
+#else
+    if (network.network_ready) ttf_font_cache_clear();
     size_t reclaimed = ttf_font_cache_clear_all();
+#endif
     size_t psram_after = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ESP_LOGI(TAG, "open start wifi=%d internal=%u/%u psram=%u/%u cache=%uK freed=%uK",
              network.network_ready,
@@ -7269,7 +7289,7 @@ static app_redraw_t turn_page(app_ctx_t* ctx, int dir) {
     if (s_reader_cleanup) s_turns = 0;
     if (s_unsaved < 8) ++s_unsaved;
     if (s_unsaved >= 8 && !s_save_failed) save_progress();
-    ESP_LOGI(TAG, "turn chapter=%u page=%u/%u pct=%u", (unsigned)s_chapter, (unsigned)s_page + 1, (unsigned)book_layout_page_count(), percent(s_page));
+    ESP_LOGD(TAG, "turn chapter=%u page=%u/%u pct=%u", (unsigned)s_chapter, (unsigned)s_page + 1, (unsigned)book_layout_page_count(), percent(s_page));
     // 预渲染未命中时也使用 GL16；到达设定页数后在本次翻页整屏全刷。
     // A cache miss still uses GL16; the selected turn count triggers a full-screen refresh on this turn.
     app_redraw_t redraw = paint_reading(ctx, MODE_GL16);
@@ -10138,13 +10158,15 @@ static app_redraw_t on_tick(app_ctx_t* ctx) {
            !ctx->request_app&&!ctx->request_return&&!ctx->request_menu&&
            !(ctx->touch&&ctx->touch->touched)&&!book_layout_page_image_count(s_page)) {
             size_t target=SIZE_MAX;
-            if(s_turn_direction>=0&&s_page+3>=book_layout_page_count()&&s_chapter+1<book_chapter_count())target=s_chapter+1;
-            else if(s_turn_direction<0&&s_page<3&&s_chapter)target=s_chapter-1;
+            if(s_turn_direction>=0&&s_page+4>=book_layout_page_count()&&s_chapter+1<book_chapter_count())target=s_chapter+1;
+            else if(s_turn_direction<0&&s_page<4&&s_chapter)target=s_chapter-1;
             if(target!=s_chapter_warm_target){s_chapter_warm_target=target;s_chapter_warm_done=false;s_chapter_warm_retry=0;}
             if(target!=SIZE_MAX&&!s_chapter_warm_done&&ctx->now_ms>=s_chapter_warm_retry) {
-                int result=book_chapter_prefetch_step(target);
-                if(result>0)s_chapter_warm_done=true;
-                else if(result<0)s_chapter_warm_retry=ctx->now_ms+1000;
+                for(unsigned step=0;step<2;++step){
+                    int result=book_chapter_prefetch_step(target);
+                    if(result>0){s_chapter_warm_done=true;break;}
+                    if(result<0){s_chapter_warm_retry=ctx->now_ms+1000;break;}
+                }
             }
         }
     }
