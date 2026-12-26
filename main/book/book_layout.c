@@ -59,6 +59,11 @@ static const blk_t* s_blocks;
 static size_t s_block_count;
 // 布局代次：重排或释放后自增，页内位图缓存靠它失效。/ Bumped on rebuild or free so page bitmap caches expire.
 static uint32_t s_generation;
+#define LAYOUT_HIGHLIGHT_MAX 64u
+static book_layout_span_t s_highlights[LAYOUT_HIGHLIGHT_MAX];
+static size_t s_highlight_count;
+static size_t s_sel_start, s_sel_end;
+static size_t s_line_source_off, s_line_source_end;
 
 // 页内插图：图片序号、页内 y、显示宽高。平坦池按页顺序存放，每页用起点表切片，
 // 这样大多数没有插图的页只花两个下标。
@@ -310,7 +315,23 @@ void book_layout_free(void) {
     s_px = 0;
     s_blocks = NULL;
     s_block_count = 0;
+    s_highlight_count = 0;
+    s_sel_start = s_sel_end = 0;
+    s_line_source_off = s_line_source_end = 0;
     s_image_rect = (EpdRect){0, 0, 0, 0};
+}
+
+void book_layout_set_highlights(const book_layout_span_t* spans, size_t count) {
+    s_highlight_count = 0;
+    if (!spans || !count) return;
+    for (size_t i = 0; i < count && s_highlight_count < LAYOUT_HIGHLIGHT_MAX; ++i) {
+        if (spans[i].end > spans[i].start) s_highlights[s_highlight_count++] = spans[i];
+    }
+}
+
+void book_layout_set_selection(size_t start, size_t end) {
+    if (end > start) { s_sel_start = start; s_sel_end = end; }
+    else { s_sel_start = s_sel_end = 0; }
 }
 
 void book_layout_set_vertical_balance(bool enabled) { s_vertical_balance=enabled; }
@@ -938,6 +959,8 @@ static bool take_line(size_t off, int advance_limit, int hang_margin, size_t* ne
         if (resume == SIZE_MAX) resume = end;
         end = ink_end; width = ink_width; s_line[end - visible_off] = 0;
     }
+    s_line_source_off = visible_off;
+    s_line_source_end = end;
     line_runs_build(block, visible_off, end);
     *line_width = (int)width;
     *next = resume == SIZE_MAX ? end : resume;
@@ -1233,6 +1256,57 @@ static bool line_has_ink(const char* line) {
     return false;
 }
 
+static int vertical_offset_y(int base_y, int px, int extra, size_t target_off) {
+    if (target_off <= s_line_source_off) return base_y;
+    static char prefix[512];
+    size_t line_len = strlen(s_line);
+    size_t delta = target_off - s_line_source_off;
+    if (delta >= line_len) delta = line_len;
+    if (delta >= sizeof(prefix)) delta = sizeof(prefix) - 1;
+    memcpy(prefix, s_line, delta);
+    prefix[delta] = 0;
+    ttf_draw_set_runs(s_line_run_count ? s_line_runs : NULL, s_line_run_count);
+    int h = ttf_vertical_text_height_px(px, prefix, s_tracking_px + extra);
+    ttf_draw_set_runs(NULL, 0);
+    return base_y + (h > 0 ? h : 0);
+}
+
+static void draw_vertical_spans(uint8_t* fb, EpdRect rect, int cell, int y, int px,
+                                int extra, bool selection_bg) {
+    if (s_line_source_end <= s_line_source_off || !s_line[0]) return;
+    const int bottom_lim = rect.y + rect.height;
+    const int line_x = cell + px + 2 < rect.x + rect.width - 3 ? cell + px + 2 : rect.x + rect.width - 3;
+    if (selection_bg) {
+        if (s_sel_end > s_sel_start && s_sel_start < s_line_source_end && s_sel_end > s_line_source_off) {
+            size_t a = s_sel_start > s_line_source_off ? s_sel_start : s_line_source_off;
+            size_t b = s_sel_end < s_line_source_end ? s_sel_end : s_line_source_end;
+            int y0 = vertical_offset_y(y, px, extra, a);
+            int y1 = vertical_offset_y(y, px, extra, b);
+            if (y1 > bottom_lim) y1 = bottom_lim;
+            if (y1 > y0) epd_fill_rect((EpdRect){cell - 2, y0, px + 4, y1 - y0}, 0xd8, fb);
+        }
+        return;
+    }
+    for (size_t i = 0; i < s_highlight_count; ++i) {
+        if (s_highlights[i].start < s_line_source_end && s_highlights[i].end > s_line_source_off) {
+            size_t a = s_highlights[i].start > s_line_source_off ? s_highlights[i].start : s_line_source_off;
+            size_t b = s_highlights[i].end < s_line_source_end ? s_highlights[i].end : s_line_source_end;
+            int y0 = vertical_offset_y(y, px, extra, a);
+            int y1 = vertical_offset_y(y, px, extra, b);
+            if (y1 > bottom_lim) y1 = bottom_lim;
+            if (y1 > y0) epd_fill_rect((EpdRect){line_x, y0, 3, y1 - y0}, 0x30, fb);
+        }
+    }
+    if (s_sel_end > s_sel_start && s_sel_start < s_line_source_end && s_sel_end > s_line_source_off) {
+        size_t a = s_sel_start > s_line_source_off ? s_sel_start : s_line_source_off;
+        size_t b = s_sel_end < s_line_source_end ? s_sel_end : s_line_source_end;
+        int y0 = vertical_offset_y(y, px, extra, a);
+        int y1 = vertical_offset_y(y, px, extra, b);
+        if (y1 > bottom_lim) y1 = bottom_lim;
+        if (y1 > y0) epd_fill_rect((EpdRect){line_x, y0, 3, y1 - y0}, 0x00, fb);
+    }
+}
+
 // 画一列：字格居中于列宽，列内自上而下逐字；转 90° 的字走旋转绘制，右上角标点抬高半格。
 // 完整列把余量摊到字间，和横排的两端对齐同一套规则。
 // Draw one column: em boxes are centered across the column pitch and glyphs run downward.
@@ -1293,11 +1367,13 @@ static void draw_vertical_column(uint8_t* fb, EpdRect rect, int left, int pitch,
     // 整列一次交给字体引擎：它按 run 换字体，并按竖排规则决定每字正立、抬角还是转 90°。
     // Hand the whole column to the font engine: it follows the run table for faces and decides
     // per glyph whether it stands upright, lifts into the corner or turns 90°.
+    draw_vertical_spans(fb, rect, cell, y, px, extra, true);
     ttf_draw_set_runs(s_line_run_count ? s_line_runs : NULL, s_line_run_count);
     (void)ttf_draw_text_px_vertical(fb, cell, y, px, s_line, s_tracking_px + extra, 0, 15);
     // 画完把游标还回去：页面其它文字、界面和状态栏都按系统字体走。
     // Hand the cursor back: every other page, the UI and the status bar use the system face.
     ttf_draw_set_runs(NULL, 0);
+    draw_vertical_spans(fb, rect, cell, y, px, extra, false);
     ttf_font_select(TTF_FONT_SLOT_SYSTEM);
 }
 
@@ -1403,6 +1479,78 @@ static void draw_line_with_icons(uint8_t* fb, int x, int baseline, int line_px,
 
 static bool line_has_inline_icon(const char* line) { return strstr(line, "\xEF\xBF\xBC") != NULL; }
 
+static int line_prefix_width_px(int line_px, size_t delta, bool heading) {
+    static char prefix[512];
+    if (!delta) return 0;
+    size_t line_len = strlen(s_line);
+    if (delta > line_len) delta = line_len;
+    if (delta >= sizeof(prefix)) delta = sizeof(prefix) - 1;
+    memcpy(prefix, s_line, delta);
+    prefix[delta] = 0;
+    int width = 0;
+    size_t pos = 0;
+    while (pos < delta) {
+        size_t n = codepoint_size(prefix + pos, delta - pos);
+        if (!n) break;
+        char glyph[5];
+        memcpy(glyph, prefix + pos, n);
+        glyph[n] = 0;
+        slot_select_for(s_line_source_off + pos);
+        width += ttf_text_width_px(line_px, glyph);
+        if (pos > 0 && !heading) width += s_tracking_px;
+        pos += n;
+    }
+    return width > 0 ? width : 0;
+}
+
+static int line_offset_x(int x, int line_px, int line_width, int line_extent,
+                         bool fitted, bool heading, size_t target_off) {
+    if (target_off <= s_line_source_off) return x;
+    if (target_off >= s_line_source_end) return x + (fitted ? line_extent : line_width);
+    size_t delta = target_off - s_line_source_off;
+    int w = line_prefix_width_px(line_px, delta, heading);
+    if (fitted && line_width > 0) w = (int)((int64_t)w * line_extent / line_width);
+    return x + w;
+}
+
+static void draw_line_spans(uint8_t* fb, EpdRect rect, int used_y, int x, int line_px,
+                            int line_width, int line_extent, bool fitted, bool heading,
+                            bool selection_bg) {
+    if (s_line_source_end <= s_line_source_off || !s_line[0]) return;
+    if (selection_bg) {
+        if (s_sel_end > s_sel_start && s_sel_start < s_line_source_end && s_sel_end > s_line_source_off) {
+            size_t a = s_sel_start > s_line_source_off ? s_sel_start : s_line_source_off;
+            size_t b = s_sel_end < s_line_source_end ? s_sel_end : s_line_source_end;
+            int x0 = line_offset_x(x, line_px, line_width, line_extent, fitted, heading, a);
+            int x1 = line_offset_x(x, line_px, line_width, line_extent, fitted, heading, b);
+            int top = rect.y + used_y - 2;
+            int h = line_px + 6;
+            if (top < rect.y) { h -= rect.y - top; top = rect.y; }
+            if (top + h > rect.y + rect.height) h = rect.y + rect.height - top;
+            if (x1 > x0 && h > 0) epd_fill_rect((EpdRect){x0, top, x1 - x0, h}, 0xd8, fb);
+        }
+        return;
+    }
+    int uy = rect.y + used_y + line_px + 3;
+    if (uy > rect.y + rect.height - 3) uy = rect.y + rect.height - 3;
+    for (size_t i = 0; i < s_highlight_count; ++i) {
+        if (s_highlights[i].start < s_line_source_end && s_highlights[i].end > s_line_source_off) {
+            size_t a = s_highlights[i].start > s_line_source_off ? s_highlights[i].start : s_line_source_off;
+            size_t b = s_highlights[i].end < s_line_source_end ? s_highlights[i].end : s_line_source_end;
+            int x0 = line_offset_x(x, line_px, line_width, line_extent, fitted, heading, a);
+            int x1 = line_offset_x(x, line_px, line_width, line_extent, fitted, heading, b);
+            if (x1 > x0) epd_fill_rect((EpdRect){x0, uy, x1 - x0, 3}, 0x30, fb);
+        }
+    }
+    if (s_sel_end > s_sel_start && s_sel_start < s_line_source_end && s_sel_end > s_line_source_off) {
+        size_t a = s_sel_start > s_line_source_off ? s_sel_start : s_line_source_off;
+        size_t b = s_sel_end < s_line_source_end ? s_sel_end : s_line_source_end;
+        int x0 = line_offset_x(x, line_px, line_width, line_extent, fitted, heading, a);
+        int x1 = line_offset_x(x, line_px, line_width, line_extent, fitted, heading, b);
+        if (x1 > x0) epd_fill_rect((EpdRect){x0, uy, x1 - x0, 3}, 0x00, fb);
+    }
+}
+
 void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
     if (!fb || page >= s_count || px != s_px || rect.width != s_rect.width ||
         rect.height != s_rect.height || rect.x < 0 || rect.y < 0 ||
@@ -1492,6 +1640,8 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
                         epd_fill_rect((EpdRect){left, guide_y, right - left, 2}, 0x50, fb);
                 }
             }
+            draw_line_spans(fb, rect, (int)used, x, line_px, line_width, line_extent, fitted, heading, true);
+            slot_select_for(off);
             // 绘制按 run 换字体：行宽、字距、两端对齐的算法一个字没动，只有取字形的槽跟着走。
             // Drawing follows the runs: width, tracking and justification math are untouched,
             // only the slot each glyph comes from changes.
@@ -1509,6 +1659,7 @@ void book_layout_draw_page(uint8_t* fb, size_t page, EpdRect rect, int px) {
             // Hand the cursor back: every other page, the UI and the status bar use the system
             // face.
             ttf_draw_set_runs(NULL, 0);
+            draw_line_spans(fb, rect, (int)used, x, line_px, line_width, line_extent, fitted, heading, false);
             ttf_font_select(TTF_FONT_SLOT_SYSTEM);
         }
         used += line_height;
@@ -1533,4 +1684,172 @@ int book_layout_draw_slice(uint8_t *fb,size_t page,EpdRect rect,int px,book_layo
     s_idle_draw=NULL;
     ttf_draw_set_runs(NULL,0);ttf_font_select(TTF_FONT_SLOT_SYSTEM);
     return cursor->failed?-1:cursor->complete?1:0;
+}
+
+bool book_layout_hit_offset(size_t page, EpdRect rect, int px, int tap_x, int tap_y, size_t* out_off) {
+    if (!out_off || !s_text || page >= s_count || px != s_px ||
+        rect.width != s_rect.width || rect.height != s_rect.height) return false;
+    if (book_layout_page_image(page) >= 0 && book_layout_page_image_count(page) == 0) return false;
+    size_t off = s_pages[page];
+    size_t end = page + 1 < s_count ? s_pages[page + 1] : s_len;
+    uint32_t img_at = s_page_img_start ? s_page_img_start[page] : 0;
+    const uint32_t img_end = s_page_img_start ? s_page_img_start[page + 1] : 0;
+    bool found = false;
+    int best_dist = INT_MAX;
+    size_t best_src = 0, best_end = 0;
+    int best_x = 0, best_y = 0, best_px = 0, best_width = 0, best_extent = 0, best_extra = 0;
+    bool best_fitted = false, best_heading = false;
+
+    if (s_vertical) {
+        int64_t used = page == 0 && s_chapter_lead_width < (unsigned)rect.width
+            ? (int64_t)s_chapter_lead_width : 0;
+        while (off < end) {
+            size_t visible = skip_image_spacing(off);
+            if (visible != off) { off = visible; continue; }
+            const blk_t* image_block = block_at(off);
+            if (image_block && image_block->image >= 0 && off == image_block->offset) {
+                while (img_at < img_end && s_images[img_at].image != image_block->image) ++img_at;
+                if (img_at < img_end) ++img_at;
+                off = image_block->offset + image_block->len;
+                if (off < end && s_text[off] == '\n') ++off;
+                continue;
+            }
+            int lead = page == 0 ? (int)s_lead_height : 0;
+            size_t next; bool paragraph_end, heading;
+            int line_px, run_height, indent, margin_before, margin_after;
+            uint8_t align;
+            if (!take_line(off, rect.height - lead, 0, &next, &paragraph_end, &line_px, &heading,
+                           &run_height, &indent, &align, &margin_before, &margin_after)) break;
+            int pitch = line_height_for(line_px);
+            int leading = used ? margin_before : 0;
+            if (used + leading + pitch > rect.width) break;
+            used += leading;
+            if (s_line[0] && s_line_source_end > s_line_source_off) {
+                int col_left = rect.x + rect.width - (int)used - pitch;
+                int dist = tap_x < col_left ? col_left - tap_x : tap_x >= col_left + pitch ? tap_x - (col_left + pitch - 1) : 0;
+                if (dist < best_dist) {
+                    int y = rect.y + lead + indent;
+                    int available = rect.height - lead;
+                    if (align == 1) y += (available - indent - run_height) / 2;
+                    else if (align == 2) y += available - indent - run_height;
+                    const blk_t* block = block_at(off);
+                    bool final_col = paragraph_end || next >= s_len || (block && next >= block->offset + block->len);
+                    int extra = 0;
+                    if (!heading && !align && (!final_col || run_height > available - indent)) {
+                        int gc = 0; size_t ln = strlen(s_line);
+                        for (size_t at = 0; at < ln;) {
+                            size_t n = codepoint_size(s_line + at, ln - at);
+                            if (!n) break;
+                            ++gc; at += n;
+                        }
+                        int slack = available - indent - run_height;
+                        if (gc > 1 && slack > 0) extra = slack / (gc - 1);
+                    }
+                    found = true; best_dist = dist;
+                    best_src = s_line_source_off; best_end = s_line_source_end;
+                    best_y = y; best_px = line_px; best_extra = extra;
+                }
+            }
+            used += pitch;
+            if (paragraph_end) used += gap_for(pitch, heading) + margin_after;
+            off = next;
+        }
+        if (found) {
+            size_t cur = best_src;
+            int step = best_px + s_tracking_px + best_extra;
+            if (step < 1) step = best_px > 0 ? best_px : 1;
+            int idx = tap_y > best_y ? (tap_y - best_y) / step : 0;
+            for (int k = 0; k < idx && cur < best_end; ++k) {
+                size_t n = codepoint_size(s_text + cur, best_end - cur);
+                if (!n || cur + n >= best_end) break;
+                cur += n;
+            }
+            *out_off = cur;
+        }
+        ttf_draw_set_runs(NULL, 0);
+        ttf_font_select(TTF_FONT_SLOT_SYSTEM);
+        return found;
+    }
+
+    rect.y += book_layout_page_top_padding(page);
+    int64_t used = page == 0 ? s_lead_height : 0;
+    while (off < end) {
+        size_t visible = skip_image_spacing(off);
+        if (visible != off) { off = visible; continue; }
+        const blk_t* image_block = block_at(off);
+        if (image_block && image_block->image >= 0 && off == image_block->offset) {
+            while (img_at < img_end && s_images[img_at].image != image_block->image) ++img_at;
+            if (img_at < img_end) {
+                const layout_image_t* rec = &s_images[img_at++];
+                used = (int64_t)rec->y + rec->height + s_px / 2;
+            }
+            off = image_block->offset + image_block->len;
+            if (off < end && s_text[off] == '\n') ++off;
+            continue;
+        }
+        size_t next; bool paragraph_end, heading;
+        int line_px, line_width, indent, margin_before, margin_after;
+        uint8_t align;
+        if (!take_line(off, s_rect.width, s_rect.x, &next, &paragraph_end, &line_px, &heading,
+                       &line_width, &indent, &align, &margin_before, &margin_after)) break;
+        int line_height = line_height_for(line_px);
+        int leading = used ? margin_before : 0;
+        if (used + leading + line_page_height(line_px, line_height, off, used + leading) > rect.height) break;
+        used += leading;
+        if (s_line[0] && s_line_source_end > s_line_source_off) {
+            int line_top = rect.y + (int)used;
+            int dist = tap_y < line_top ? line_top - tap_y :
+                tap_y >= line_top + line_height ? tap_y - (line_top + line_height - 1) : 0;
+            if (dist < best_dist) {
+                int x = rect.x + indent;
+                int available = rect.width - indent;
+                if (align == 1) x += (available - line_width) / 2;
+                else if (align == 2) x += available - line_width;
+                const blk_t* line_block = block_at(off);
+                bool final_line = paragraph_end || next >= s_len ||
+                    (line_block && next >= line_block->offset + line_block->len);
+                bool fitted = !heading && !align && (!final_line || line_width > available);
+                int line_extent = line_width > 0 ? line_width : 0;
+                if (fitted) {
+                    int hang = s_rect.x > 4 ? line_px / 3 : 0;
+                    if (hang > s_rect.x - 4) hang = s_rect.x - 4;
+                    line_extent = line_width > available ? available + hang : available;
+                }
+                found = true; best_dist = dist;
+                best_src = s_line_source_off; best_end = s_line_source_end;
+                best_x = x; best_px = line_px; best_width = line_width; best_extent = line_extent;
+                best_fitted = fitted; best_heading = heading;
+            }
+        }
+        used += line_height;
+        if (paragraph_end) used += gap_for(line_height, heading) + margin_after;
+        off = next;
+    }
+    if (found) {
+        int rel = tap_x - best_x;
+        if (rel <= 0) {
+            *out_off = best_src;
+        } else {
+            int target_w = best_fitted && best_extent > 0
+                ? (int)((int64_t)rel * best_width / best_extent) : rel;
+            size_t cur = best_src;
+            int acc = 0;
+            while (cur < best_end) {
+                size_t n = codepoint_size(s_text + cur, best_end - cur);
+                if (!n) break;
+                char glyph[5]; memcpy(glyph, s_text + cur, n); glyph[n] = 0;
+                slot_select_for(cur);
+                int gw = ttf_text_width_px(best_px, glyph);
+                int add = gw + (cur > best_src && !best_heading ? s_tracking_px : 0);
+                if (acc + add / 2 >= target_w) break;
+                acc += add;
+                if (cur + n >= best_end) break;
+                cur += n;
+            }
+            *out_off = cur;
+        }
+    }
+    ttf_draw_set_runs(NULL, 0);
+    ttf_font_select(TTF_FONT_SLOT_SYSTEM);
+    return found;
 }

@@ -90,6 +90,7 @@ async function setup({responses = [], confirmations = [true], mode = 'ap'} = {})
     Image: ImageMock, performance: {now: () => state.clock},
     setInterval: paint => {const id=state.timers.size+1;state.timers.set(id,paint);return id},
     clearInterval: id => state.timers.delete(id),
+    setTimeout: fn => {fn(); return 0;},
     confirm: () => confirmations.length ? confirmations.shift() : true});
   context.URL = {createObjectURL: () => 'blob:test', revokeObjectURL() {}};
   vm.runInContext(source, context);
@@ -143,8 +144,8 @@ async function setup({responses = [], confirmations = [true], mode = 'ap'} = {})
     assert(section.result.history.some(text=>text.startsWith('等待设备确认')&&text.endsWith('400 KB/s · 已用 3.0 秒')));
     assert.equal(t.state.timers.size,0);
   }
-  for(const response of [{failure:'error'},{failure:'abort'},{status:200,raw:'invalid JSON'}]){
-    t=await setup({responses:[response]});
+  for(const response of [{failure:'error',retry:true},{failure:'abort'},{status:200,raw:'invalid JSON',retry:true}]){
+    t=await setup({responses:response.retry?[response,response]:[response]});
     const section=t.sections.find(s=>s.dataset.kind==='font');
     section.input.files=[{name:'test.ttf',size:1200000}];
     await section.send.onclick();
@@ -166,9 +167,11 @@ async function setup({responses = [], confirmations = [true], mode = 'ap'} = {})
     t.nodes.get('signatureText').value='字'.repeat(32);await t.nodes.get('signatureSave').onclick();assert.equal(t.state.signatures.length,2);
 
     const generic = t.sections.find(s => s.dataset.kind === 'file');
+    const getsBefore = t.state.gets.length;
     generic.input.files = [{name: 'README', size: 0}, {name: '升级 包%+#.bin', size: 32}, {name: '.env', size: 17}];
     await generic.send.onclick();
     assert.equal(t.state.sent.length, 3);
+    assert.equal(t.state.gets.length - getsBefore, 1);
     assert.deepEqual(t.state.sent.map(s => new URL('http://pico' + s.url).searchParams.get('path')), ['README', '升级 包%+#.bin', '.env']);
     assert.match(generic.result.textContent, /已保存 3 个文件到 \/$/);
     t.nodes.get('entries').children[0].children[0].children[0].onclick();
@@ -178,8 +181,8 @@ async function setup({responses = [], confirmations = [true], mode = 'ap'} = {})
     assert.equal(new URL('http://pico' + t.state.sent.at(-1).url).searchParams.get('path'), 'books/文件 没有扩展名');
     assert.match(generic.result.textContent, /已保存 \/books\/文件 没有扩展名/);
   }
-  for(const response of [{failure:'error'},{failure:'abort'},{status:200,raw:'invalid JSON'}]){
-    t=await setup({responses:[response]});
+  for(const response of [{failure:'error',retry:true},{failure:'abort'},{status:200,raw:'invalid JSON',retry:true}]){
+    t=await setup({responses:response.retry?[response,response]:[response]});
     const section=t.sections.find(s=>s.dataset.kind==='font');
     section.input.files=[{name:'test.ttf',size:1200000}];
     await section.send.onclick();
@@ -187,6 +190,11 @@ async function setup({responses = [], confirmations = [true], mode = 'ap'} = {})
     assert(!section.result.textContent.startsWith('已保存'));
     assert(!section.send.disabled&&!section.input.disabled);
   }
+  t = await setup({responses: [{failure: 'error'}, {status: 200, body: {ok: true}}]});
+  t.sections[0].input.files = [{name: 'retry.epub', size: 100}];
+  await t.sections[0].send.onclick();
+  assert.equal(t.state.sent.length, 2);
+  assert.match(t.sections[0].result.textContent, /已保存 retry\.epub/);
   t = await setup({responses: [{status: 409, body: {error: '同名文件已存在'}}, {status: 200, body: {ok: true}}]});
   const generic = t.sections.find(s => s.dataset.kind === 'file');
   generic.input.files = [{name: '升级.bin', size: 32}];

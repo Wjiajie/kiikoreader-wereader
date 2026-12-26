@@ -58,6 +58,17 @@ void book_layout_set_images_visible(bool visible);
 /// own. Off selects horizontal layout, including whole English words; call before a re-layout.
 void book_layout_set_vertical(bool vertical);
 bool book_layout_vertical(void);
+/// 已保存划线或临时选区的章内 UTF-8 字节区间 [start, end)。
+typedef struct {
+    uint32_t start;
+    uint32_t end;
+} book_layout_span_t;
+/// 设置当前章已保存划线区间（拷贝至内部有界表）；book_layout_free() 时清空。
+void book_layout_set_highlights(const book_layout_span_t* spans, size_t count);
+/// 设置当前临时划线选区 [start, end)；start >= end 表示清除。
+void book_layout_set_selection(size_t start, size_t end);
+/// 按页面坐标反查最接近的正文 UTF-8 字节偏移；纯插图页或未排版返回 false。
+bool book_layout_hit_offset(size_t page, EpdRect rect, int px, int tap_x, int tap_y, size_t* out_off);
 /// EPUB 章节首页预留标题区并跳过已经在题头显示的前置标题块；每章重排前调用。
 /// Reserve a first-page chapter heading and skip heading blocks already shown there; call before each chapter layout.
 void book_layout_set_chapter_lead(size_t skip_bytes, unsigned height_px);

@@ -10,11 +10,10 @@
 #include "app_registry.h"
 
 extern const app_desc_t app_book;
-#if KIIKO_BOARD_METALIO47
-extern const app_desc_t app_weread;
-#endif
 extern const app_desc_t app_image;
+#if !KIIKO_BOARD_METALIO47
 extern const app_desc_t app_cloud_sync;
+#endif
 extern const app_desc_t app_dashboard;
 extern const app_desc_t app_files;
 extern const app_desc_t app_device_settings;
@@ -24,13 +23,12 @@ extern const app_desc_t app_device_settings;
 static const app_desc_t* const s_apps[] = {
     &app_dashboard,
     &app_book,
-#if KIIKO_BOARD_METALIO47
-    &app_weread,
-#endif
     &app_files,
     &app_device_settings,
     &app_image,
+#if !KIIKO_BOARD_METALIO47
     &app_cloud_sync,
+#endif
 };
 
 #define APP_COUNT ((int)(sizeof(s_apps) / sizeof(s_apps[0])))

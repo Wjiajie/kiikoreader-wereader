@@ -109,11 +109,7 @@ static void status_fit_signature(char *text, int width) {
     }
 }
 
-static const char *const labels[] = {"首页", "书架",
-#if KIIKO_BOARD_METALIO47
-    "微信读书",
-#endif
-    "文件管理", "设置"};
+static const char *const labels[] = {"首页", "书架", "文件管理", "设置"};
 static int s_power_signature=-1000;
 static int power_signature(void) {
     const pmu_snapshot_t *pmu=read_pico_pmu_get();
@@ -148,11 +144,7 @@ static void icon(uint8_t *fb, int tab, int cx, int y) {
     // 四个底栏图标固定用 Lucide 细线原图，线宽与状态栏一致；y 是图标盒顶边。
     // The four bar icons stay on upstream Lucide line art at the status-bar stroke weight; y is the box top.
     static const ui_icon_t tabs[UI_TAB_COUNT] = {
-        UI_ICON_HOUSE, UI_ICON_LIBRARY_BIG,
-#if KIIKO_BOARD_METALIO47
-        UI_ICON_BOOK_OPEN,
-#endif
-        UI_ICON_FOLDER_OPEN, UI_ICON_SLIDERS_HORIZONTAL,
+        UI_ICON_HOUSE, UI_ICON_LIBRARY_BIG, UI_ICON_FOLDER_OPEN, UI_ICON_SLIDERS_HORIZONTAL,
     };
     if (tab < 0 || tab >= UI_TAB_COUNT) return;
     ui_click_feedback_register(fb, (EpdRect){cx - 30, y - 12, 60, 60}, UI_CLICK_NAV, tabs[tab]);

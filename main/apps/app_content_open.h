@@ -9,9 +9,12 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 bool app_book_request_open(const char *path);
 bool app_book_request_open_from_home(const char *path);
+/// 打开书籍并直达指定章节与字节偏移（供首页划线卡片跳回原文）。
+bool app_book_request_open_at(const char *path, uint16_t chapter, uint32_t byte_off, bool from_home);
 /// 一次性深睡恢复；保持保存的正文位置与全屏状态。/ One-shot deep-sleep resume with saved position and fullscreen state.
 bool app_book_request_resume(const char *path, bool fullscreen);
 /// 仅导出已打开阅读上下文。/ Export only an already open reader context.
